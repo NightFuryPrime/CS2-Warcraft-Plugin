@@ -10,7 +10,7 @@ This page is the operational runbook for installing, upgrading, rolling back, an
 - File access to the CS2 server `game/csgo` directory.
 - Git, if you are cloning the repository or building from source.
 
-Warcraft `4.2.0` targets .NET 10. Install the `10.0.404` SDK or a later patch in the `10.0.4xx` feature band. You can build from Visual Studio 2026 with the SDK installed separately. Visual Studio 18.9 is the first release that bundled this SDK feature band.
+Warcraft `4.3.1` targets .NET 10. Install the `10.0.404` SDK or a later patch in the `10.0.4xx` feature band. You can build from Visual Studio 2026 with the SDK installed separately. Visual Studio 18.9 is the first release that bundled this SDK feature band.
 
 Useful upstream references:
 
@@ -153,6 +153,7 @@ WarcraftPlugin/
   lang/
     en.json
     da.json
+    de.json
     ru.json
     tr.json
 ```
@@ -165,7 +166,7 @@ Stage from clean Release output using the deploy target below. The CounterStrike
 2. Stop the CS2 server. A full restart is recommended for production upgrades.
 3. Run the backup procedure below and keep the previous Metamod, CounterStrikeSharp, and Warcraft artifacts.
 4. Upgrade to Metamod build `1491` and CounterStrikeSharp `1.0.381` with runtime. Recheck the Metamod entry in `gameinfo.gi` after updating CS2.
-5. Move the previous Warcraft directory outside the server plugin search path, then install a clean Warcraft `4.2.0` deployment.
+5. Move the previous Warcraft directory outside the server plugin search path, then install a clean Warcraft `4.3.1` deployment. The release ZIP targets Windows x64; qualify Linux builds separately.
 6. Copy the backed-up database, any matching SQLite sidecars, custom config, menu config, custom heroes, and logs to their original relative paths.
 7. Start the server and check `meta version`, `meta list`, and `css_plugins list`.
 8. Join as a real client and run the smoke test below.
@@ -294,13 +295,13 @@ dotnet build WarcraftPlugin\WarcraftPlugin.csproj -c Debug --no-incremental
 dotnet build WarcraftPlugin\WarcraftPlugin.csproj -c Release --no-incremental
 ```
 
-Release builds create `WarcraftPlugin.4.2.0.nupkg` under the Release output directory. Use `WarcraftPluginDeployDir` to stage a server deployment from clean build output:
+Release builds create `WarcraftPlugin.4.3.1.nupkg` under the Release output directory. Use `WarcraftPluginDeployDir` to stage a server deployment from clean build output:
 
 ```powershell
 dotnet build WarcraftPlugin\WarcraftPlugin.csproj -c Release --artifacts-path .artifacts -p:WarcraftPluginDeployDir="C:\Path\To\Staging\WarcraftPlugin"
 ```
 
-Choose an empty artifacts and staging path for a clean release. To build HeroMaker and optionally copy its source files to a test server, run:
+Choose an empty artifacts and staging path for a clean release. Default Release builds keep `EnableSmokeTestHarness=false` so test-only smoke harness commands are excluded from release packages. To run live dedicated-server bot verification in an isolated staged server copy, use `Tools\Run-LiveServerSmokeTest.ps1` (which compiles with `-p:EnableSmokeTestHarness=true`). To build HeroMaker and optionally copy its source files to a test server, run:
 
 ```powershell
 dotnet build Tools\HeroMaker\HeroMaker.csproj -c Release

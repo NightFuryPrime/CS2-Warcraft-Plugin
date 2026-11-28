@@ -19,6 +19,6 @@ internal class GlovesOfDazzle : ShopItem
 
     internal override void Apply(CCSPlayerController player)
     {
-        new GrenadeSupplyEffect(player, GrenadeType, GrenadeInterval, Localizer["item.gloves_of_dazzle.grenade_name"]).Start();
+        new GrenadeSupplyEffect(player, GrenadeType, Math.Max(1f, GrenadeInterval), Localizer["item.gloves_of_dazzle.grenade_name"]).Start();
     }
 }

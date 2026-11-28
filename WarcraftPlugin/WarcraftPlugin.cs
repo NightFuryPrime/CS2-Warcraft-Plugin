@@ -59,7 +59,7 @@ namespace WarcraftPlugin
         };
         [JsonPropertyName("ItemOverrides")]
         public Dictionary<string, Dictionary<string, object>> ItemOverrides { get; set; } =
-            Shop.Items.GetConfigurableProperties();
+            Shop.CreateDefaultItemOverrides();
 
         [JsonPropertyName("EnableDebugLogs")] public bool EnableDebugLogs { get; set; } = false;
         [JsonPropertyName("DefaultMenuScale")] public string DefaultMenuScale { get; set; } = MenuPreferenceResolver.SafeDefault.Scale.ToString();
@@ -82,7 +82,8 @@ namespace WarcraftPlugin
         public static WarcraftPlugin Instance => _instance;
 
         public override string ModuleName => "Warcraft";
-        public override string ModuleVersion => "4.2.0";
+        public override string ModuleVersion => "4.3.1";
+        internal DebugCapture? DebugCapture { get; private set; }
 
         public const int MaxLevel = 16;
         public const int MaxSkillLevel = 5;
@@ -102,11 +103,13 @@ namespace WarcraftPlugin
         private Timer _queuePressureTimer;
         private readonly ConcurrentDictionary<ulong, MenuPreference> _menuPreferences = new();
         private readonly ConcurrentDictionary<ulong, byte> _classMenuLoads = new();
+        private readonly ConcurrentDictionary<IntPtr, byte> _classChangesInFlight = new();
 
         public Config Config { get; set; } = null!;
 
         internal int DatabasePendingQueueDepth => _database?.PendingQueueDepth ?? 0;
         internal int DatabaseDirtyCount => _database?.DirtyCount ?? 0;
+        internal WarcraftDatabase Database => _database;
 
         internal WarcraftPlayer GetWcPlayer(CCSPlayerController player)
         {
@@ -221,25 +224,30 @@ namespace WarcraftPlugin
 
         internal static void RefreshPlayerName(CCSPlayerController player)
         {
-            if (player == null || !player.IsValid) return;
+            if (player == null || !player.IsValid || Instance == null) return;
             if (Instance.Config.DisableNamePrefix) return;
 
-            var warcraftPlayer = Instance.GetWcPlayer(player);
+            ApplyFormattedPlayerName(player);
 
-            if (warcraftPlayer == null) return;
+            Instance.AddTimer(1f, () =>
+            {
+                if (player == null || !player.IsValid || Instance == null || Instance.Config.DisableNamePrefix) return;
+                ApplyFormattedPlayerName(player);
+            }, TimerFlags.STOP_ON_MAPCHANGE);
+        }
+
+        private static void ApplyFormattedPlayerName(CCSPlayerController player)
+        {
+            var warcraftPlayer = Instance?.GetWcPlayer(player);
+            var warcraftClass = warcraftPlayer?.GetClass();
+            if (warcraftPlayer == null || warcraftClass == null)
+                return;
 
             var playerNameClean = player.GetRealPlayerName();
-            var playerNameWithPrefix = $"{warcraftPlayer.GetLevel()} [{warcraftPlayer.GetClass().LocalizedDisplayName}] {playerNameClean}";
+            var playerNameWithPrefix = $"{warcraftPlayer.GetLevel()} [{warcraftClass.LocalizedDisplayName}] {playerNameClean}";
 
             player.PlayerName = playerNameWithPrefix;
             Utilities.SetStateChanged(player, "CBasePlayerController", "m_iszPlayerName");
-
-            Instance.AddTimer(1, () =>
-            {
-                if (player == null || !player.IsValid) return;
-                player.PlayerName = playerNameWithPrefix;
-                Utilities.SetStateChanged(player, "CBasePlayerController", "m_iszPlayerName");
-            });
         }
 
         public override void Load(bool hotReload)
@@ -247,6 +255,9 @@ namespace WarcraftPlugin
             base.Load(hotReload);
             _instance = this;
             PersistentLogger.Initialize(ModuleDirectory);
+            DebugCapture = new DebugCapture(ModuleDirectory);
+            if (Config.EnableDebugLogs && DebugCapture.Start(DebugOptions.Startup, null, out var captureStatus))
+                PersistentLogger.Info(nameof(DebugCapture), captureStatus, mirrorConsole: true);
             PersistentLogger.Info(nameof(WarcraftPlugin), $"Loading {ModuleName} v{ModuleVersion} (hotReload={hotReload}).", mirrorConsole: true);
 
             if (!string.IsNullOrEmpty(Server.MapName) && !hotReload)
@@ -370,6 +381,10 @@ namespace WarcraftPlugin
                 AddUniqueCommand(alias, "run cooldown diagnostics", CommandCooldownDiagnostics);
 
             AddUniqueCommand("perf.capture", "capture Warcraft performance diagnostics", CommandPerformanceCapture);
+            AddUniqueCommand("css_wcdebug", "start or stop a Warcraft debug capture", CommandDebugCapture);
+#if WC_SMOKETEST
+            AddUniqueCommand("wc_smoketest", "run live server smoke tests (server console only)", CommandSmokeTest);
+#endif
 
             RegisterListener<Listeners.OnClientPutInServer>(OnClientPutInServerHandler);
             RegisterListener<Listeners.OnMapStart>(OnMapStartHandler);
@@ -378,23 +393,32 @@ namespace WarcraftPlugin
 
             RegisterListener<Listeners.OnServerPrecacheResources>((manifest) =>
             {
+                using var debug = DebugTrace.Begin();
+                void Precache(string asset)
+                {
+                    manifest.AddResource(asset);
+                    if (debug.Includes(DebugCategory.Models) &&
+                        Warcraft.ModelAsset(asset) is { } model && model.EndsWith(".vmdl", StringComparison.OrdinalIgnoreCase))
+                        debug.Log(DebugCategory.Models, "model.precache", "requested", "resource_manifest", new(Asset: model));
+                }
+
                 //Models - kept here for backwards compatibility
-                manifest.AddResource("models/props/de_dust/hr_dust/dust_crates/dust_crate_style_01_32x32x32.vmdl");
-                manifest.AddResource("models/tools/bullet_hit_marker.vmdl");
-                manifest.AddResource("models/generic/bust_02/bust_02_a.vmdl"); //destructable prop
-                manifest.AddResource("models/weapons/w_muzzlefireshape.vmdl"); //fireball
-                manifest.AddResource("models/anubis/structures/pillar02_base01.vmdl"); //spring trap
+                Precache("models/props/de_dust/hr_dust/dust_crates/dust_crate_style_01_32x32x32.vmdl");
+                Precache("models/tools/bullet_hit_marker.vmdl");
+                Precache("models/generic/bust_02/bust_02_a.vmdl"); //destructable prop
+                Precache("models/weapons/w_muzzlefireshape.vmdl"); //fireball
+                Precache("models/anubis/structures/pillar02_base01.vmdl"); //spring trap
                 manifest.AddResource("sounds/physics/body/body_medium_break3.vsnd");
 
                 //preload class specific resources
                 foreach (var resources in classManager.GetAllClasses().SelectMany(x => x.PreloadResources).ToList())
                 {
-                    manifest.AddResource(resources);
+                    Precache(resources);
                 }
 
                 foreach (var resource in classManager.GetCustomHeroResources())
                 {
-                    manifest.AddResource(resource);
+                    Precache(resource);
                 }
 
                 foreach (var p in Particles.Paths)
@@ -411,6 +435,20 @@ namespace WarcraftPlugin
             _eventSystem.Initialize();
 
             VolumeFix.Load();
+
+            if (hotReload)
+            {
+                Server.NextFrame(() =>
+                {
+                    foreach (var connectedPlayer in Utilities.GetPlayers())
+                    {
+                        if (connectedPlayer != null && connectedPlayer.IsValid && GetWcPlayer(connectedPlayer) == null)
+                        {
+                            OnClientPutInServerHandler(connectedPlayer.Slot);
+                        }
+                    }
+                });
+            }
 
         }
 
@@ -429,25 +467,38 @@ namespace WarcraftPlugin
 
         private void ShowClassMenu(CCSPlayerController player)
         {
-            if (player == null || !player.IsValid)
+            if (player == null || !player.IsValid || player.IsBot)
+                return;
+
+            var steamId = (long)player.SteamID;
+            if (steamId <= 0)
                 return;
 
             var key = GetMenuPreferenceKey(player);
             if (!_classMenuLoads.TryAdd(key, 0))
                 return;
 
-            FireAndForget(ShowClassMenuAsync(player), nameof(ShowClassMenu));
+            var expectedHandle = player.Handle;
+            PlayerProgressSnapshot? latestSnapshot = PlayerProgressSnapshot.TryCreate(player, out var snapshot)
+                ? snapshot
+                : null;
+
+            FireAndForget(ShowClassMenuAsync(player, expectedHandle, steamId, key, latestSnapshot), nameof(ShowClassMenu));
         }
 
-        private async Task ShowClassMenuAsync(CCSPlayerController player)
+        private async Task ShowClassMenuAsync(
+            CCSPlayerController player,
+            IntPtr expectedHandle,
+            long steamId,
+            ulong key,
+            PlayerProgressSnapshot? latestSnapshot)
         {
-            var key = GetMenuPreferenceKey(player);
             try
             {
-                var databaseClassInformation = await _database.LoadClassInformationFromDatabase(player);
+                var databaseClassInformation = await _database.LoadClassInformationFromDatabase(steamId, latestSnapshot);
                 Server.NextFrame(() =>
                 {
-                    if (player == null || !player.IsValid)
+                    if (player == null || !player.IsValid || player.Handle != expectedHandle || (long)player.SteamID != steamId)
                         return;
 
                     ClassMenu.Show(player, databaseClassInformation);
@@ -460,7 +511,7 @@ namespace WarcraftPlugin
                 Console.WriteLine(ex.StackTrace);
                 Server.NextFrame(() =>
                 {
-                    if (player == null || !player.IsValid)
+                    if (player == null || !player.IsValid || player.Handle != expectedHandle)
                         return;
 
                     player.PrintToChat($" {ChatColors.Red}Error loading class menu. Please try again later.");
@@ -482,26 +533,36 @@ namespace WarcraftPlugin
         [RequiresPermissions("@css/root")]
         private void CommandCooldownDiagnostics(CCSPlayerController admin, CommandInfo commandInfo)
         {
-            CooldownDiagnostics.Run(admin);
+            if (admin != null && !admin.IsValid)
+                return;
+
+            CooldownDiagnostics.Run(admin, commandInfo.ReplyToCommand);
         }
 
         [RequiresPermissions("@css/root")]
         private void CommandPerformanceCapture(CCSPlayerController admin, CommandInfo commandInfo)
         {
-            if (admin == null || !admin.IsValid)
+            if (admin != null && !admin.IsValid)
                 return;
 
-            var seconds = 60;
             var durationArgument = commandInfo.ArgByIndex(1);
+            if (string.Equals(durationArgument, "stop", StringComparison.OrdinalIgnoreCase))
+            {
+                PerformanceDiagnostics.Stop(out var stopReport);
+                commandInfo.ReplyToCommand(stopReport);
+                return;
+            }
+
+            var seconds = 60;
             if (!string.IsNullOrWhiteSpace(durationArgument) && !int.TryParse(durationArgument, out seconds))
             {
-                commandInfo.ReplyToCommand("Usage: !perf.capture [seconds, 10-300]");
+                commandInfo.ReplyToCommand("Usage: !perf.capture [seconds, 10-300 | stop]");
                 return;
             }
 
             if (seconds is < 10 or > 300)
             {
-                commandInfo.ReplyToCommand("Usage: !perf.capture [seconds, 10-300]");
+                commandInfo.ReplyToCommand("Usage: !perf.capture [seconds, 10-300 | stop]");
                 return;
             }
 
@@ -509,13 +570,65 @@ namespace WarcraftPlugin
             commandInfo.ReplyToCommand(message);
         }
 
+        internal static bool CanManageDebugCapture(bool serverConsole, bool validClient, bool hasRoot) =>
+            serverConsole || (validClient && hasRoot);
+
+        private void CommandDebugCapture(CCSPlayerController? caller, CommandInfo command)
+        {
+            var valid = caller?.IsValid == true;
+            if (!CanManageDebugCapture(caller == null, valid,
+                    valid && AdminManager.PlayerHasPermissions(caller!, "@css/root")))
+            {
+                command.ReplyToCommand("Warcraft debug capture requires @css/root.");
+                return;
+            }
+
+            var capture = DebugCapture!;
+            var action = command.ArgByIndex(1)?.ToLowerInvariant();
+            if (action is null or "" or "status" && command.ArgCount <= 2)
+            {
+                command.ReplyToCommand(capture.Status());
+                return;
+            }
+            if (action == "off" && command.ArgCount == 2)
+            {
+                capture.Stop("manual");
+                command.ReplyToCommand(capture.Status());
+                return;
+            }
+            if (action == "on" &&
+                DebugOptions.TryParse(Enumerable.Range(2, command.ArgCount - 2).Select(command.ArgByIndex).ToArray(), out var options))
+            {
+                var selected = options.Slot is int slot && slot < Server.MaxPlayers
+                    ? DebugTrace.Actor(Utilities.GetPlayerFromSlot(slot))
+                    : null;
+                capture.Start(options, selected, out var status);
+                command.ReplyToCommand(status);
+                return;
+            }
+            command.ReplyToCommand("Usage: css_wcdebug status | off | on [models,abilities,functions,gameplay | all] [10-300] [slot=N] [hero=ID]");
+        }
+
+#if WC_SMOKETEST
+        private void CommandSmokeTest(CCSPlayerController caller, CommandInfo commandInfo)
+        {
+            if (caller != null)
+            {
+                commandInfo.ReplyToCommand("wc_smoketest may only be executed from the server console.");
+                return;
+            }
+
+            ServerSmokeTestDiagnostics.HandleCommand(this, commandInfo);
+        }
+#endif
+
         [RequiresPermissions("@css/addxp")]
         private void CommandAddXp(CCSPlayerController admin, CommandInfo commandInfo)
         {
             var xpArg = commandInfo.ArgByIndex(1);
-            if (string.IsNullOrWhiteSpace(xpArg) || !int.TryParse(xpArg, out var xpToAdd))
+            if (string.IsNullOrWhiteSpace(xpArg) || !int.TryParse(xpArg, out var xpToAdd) || xpToAdd <= 0)
             {
-                admin.PrintToChat("Missing XP amount. Correct usage: !addxp <amount> [target]");
+                ReplyToCaller(admin, commandInfo, "Missing or invalid positive XP amount. Correct usage: !addxp <amount> [target]");
                 return;
             }
 
@@ -530,8 +643,25 @@ namespace WarcraftPlugin
                 target = resolvedTarget;
             }
 
+            if (target == null || !target.IsValid)
+            {
+                commandInfo.ReplyToCommand("Target player is required when running !addxp from server console.");
+                return;
+            }
+
             commandInfo.ReplyToCommand(Localizer["xp.add", xpToAdd, target.PlayerName]);
             XpSystem.AddXp(target, xpToAdd);
+        }
+
+        private static void ReplyToCaller(CCSPlayerController? player, CommandInfo commandInfo, string message)
+        {
+            if (player != null && player.IsValid)
+            {
+                player.PrintToChat(message);
+                return;
+            }
+
+            commandInfo.ReplyToCommand(message);
         }
 
         //[RequiresPermissions("@css/setlevel")]
@@ -580,7 +710,7 @@ namespace WarcraftPlugin
 
         private void CommandHelp(CCSPlayerController player, CommandInfo commandinfo)
         {
-            player.PrintToChat($" {Localizer["command.help.description"]}");
+            ReplyToCaller(player, commandinfo, $" {Localizer["command.help.description"]}");
         }
 
         private void CommandPlayerInfo(CCSPlayerController player, CommandInfo commandInfo)
@@ -592,15 +722,21 @@ namespace WarcraftPlugin
                 var resolved = GetTarget(commandInfo, 1);
                 if (resolved == null)
                 {
-                    player.PrintToChat($" {Localizer["command.info.target_not_found"]}");
+                    ReplyToCaller(player, commandInfo, $" {Localizer["command.info.target_not_found"]}");
                     return;
                 }
                 target = resolved;
             }
 
+            if (target == null || !target.IsValid)
+            {
+                commandInfo.ReplyToCommand("Usage: info <player>");
+                return;
+            }
+
             foreach (var line in BuildPlayerInfoLines(player, target))
             {
-                player.PrintToChat(line);
+                ReplyToCaller(player, commandInfo, line);
             }
         }
 
@@ -642,20 +778,14 @@ namespace WarcraftPlugin
             var pawn = target.PlayerPawn?.Value;
             var speed = pawn?.VelocityModifier ?? 1f;
             var gravity = pawn?.GravityScale ?? 1f;
-            var damageReduction = 0f;
-            var hasImmunity = false;
-
-            if (pawn != null)
+            var damageReduction = 0.0;
+            var bulwark = GetWcPlayer(target)?.Items.OfType<DeathboundBulwark>().FirstOrDefault();
+            if (bulwark != null)
             {
-                try
-                {
-                    hasImmunity = Schema.GetSchemaValue<bool>(pawn.Handle, "CCSPlayerPawn", "m_bGunGameImmunity");
-                }
-                catch
-                {
-                    hasImmunity = false;
-                }
+                damageReduction = Math.Clamp(bulwark.DamageReduction, 0.0, 0.9);
             }
+
+            var hasImmunity = pawn != null && pawn.IsValid && pawn.GunGameImmunity;
 
             yield return $" {ChatColors.Blue}{Localizer["command.info.buffs"]}{ChatColors.Default}:";
             yield return $"   {Localizer["command.info.buff.speed", speed * 100]}";
@@ -718,13 +848,53 @@ namespace WarcraftPlugin
             }
         }
 
-        private void OnClientDisconnectHandler(int slot)
+        internal void CleanupDisconnectedPlayer(CCSPlayerController player, int slot = -1)
         {
             PlayerCache.Invalidate();
-            var player = new CCSPlayerController(NativeAPI.GetEntityFromIndex(slot + 1));
-            var liveHandle = player?.IsValid == true ? player.Handle : IntPtr.Zero;
-            var removedPlayer = RemoveWcPlayerByIdentity(slot, liveHandle);
+            var isLiveController = player != null && player.IsValid;
+            var liveHandle = isLiveController ? player.Handle : IntPtr.Zero;
+            var effectiveSlot = slot >= 0 ? slot : (isLiveController ? player.Slot : -1);
+            var liveName = isLiveController ? player.GetRealPlayerName() : string.Empty;
+
+            var removedPlayer = RemoveWcPlayerByIdentity(effectiveSlot, liveHandle);
             var cleanupHandle = removedPlayer?.CapturedHandle ?? liveHandle;
+            var steamId = removedPlayer?.CapturedSteamId ?? (isLiveController ? player.SteamID : 0);
+
+            if (steamId > 0)
+            {
+                MenuApi.CloseActiveMenuBySteamId(steamId);
+                CS2MenuManager.API.Menu.WasdMenuInstance.CleanupPlayerState(steamId);
+                _classMenuLoads.TryRemove(steamId, out _);
+            }
+            else if (cleanupHandle != IntPtr.Zero)
+            {
+                MenuApi.CloseActiveMenuByHandle(cleanupHandle);
+            }
+
+            if (removedPlayer != null)
+            {
+                if (!string.IsNullOrWhiteSpace(liveName))
+                    removedPlayer.CapturedName = liveName;
+
+                if (removedPlayer.CapturedSteamId > 0 &&
+                    PlayerProgressSnapshot.TryCreateFromWcPlayer(removedPlayer, liveName, out var snapshot))
+                {
+                    MarkPlayerProgressDirty(snapshot, "disconnect");
+                    QueueDirtyPlayerFlush(snapshot.SteamId, "disconnect");
+                }
+
+                try
+                {
+                    removedPlayer.GetClass()?.OnPlayerDisconnected();
+                }
+                catch (Exception ex)
+                {
+                    PersistentLogger.Error(nameof(CleanupDisconnectedPlayer), "Error running class disconnect cleanup.", ex, mirrorConsole: false);
+                }
+
+                Core.CooldownManager.Clear(removedPlayer);
+                WeaponInsuranceService.Clear(removedPlayer.CapturedSteamId, removedPlayer.CapturedHandle);
+            }
 
             if (cleanupHandle != IntPtr.Zero)
             {
@@ -733,17 +903,21 @@ namespace WarcraftPlugin
                 WarcraftInvisibilityManager.ResetPlayer(cleanupHandle);
             }
 
-            if (removedPlayer != null)
-            {
-                CooldownManager.Clear(removedPlayer);
-                WeaponInsuranceService.Clear(removedPlayer.CapturedSteamId, removedPlayer.CapturedHandle);
-            }
-
-            if (player?.IsValid == true)
+            if (isLiveController)
             {
                 DerivedPlayerStateManager.ResetPlayer(player);
                 WeaponInsuranceService.Clear(player);
             }
+        }
+
+        private void OnClientDisconnectHandler(int slot)
+        {
+            var entityPtr = NativeAPI.GetEntityFromIndex(slot + 1);
+            var player = entityPtr != IntPtr.Zero ? new CCSPlayerController(entityPtr) : null;
+            using var debug = DebugTrace.Begin(player);
+            debug.Log(DebugCategory.Gameplay, "player.cleanup", "started", "disconnect");
+            DebugCapture?.StopForSlot(slot);
+            CleanupDisconnectedPlayer(player, slot);
         }
 
         private void StartSaveClientsTimer()
@@ -888,18 +1062,45 @@ namespace WarcraftPlugin
             }
         }
 
+        private void ResetAllInMemoryProgress()
+        {
+            foreach (var entry in WarcraftPlayers)
+            {
+                var wcPlayer = entry.Value;
+                if (wcPlayer == null)
+                    continue;
+
+                wcPlayer.currentLevel = 0;
+                wcPlayer.currentXp = 0;
+                XpSystem?.RecalculateXpForLevel(wcPlayer);
+                for (int i = 0; i < 4; i++)
+                {
+                    wcPlayer.SetAbilityLevel(i, 0);
+                }
+                wcPlayer.Items?.Clear();
+            }
+        }
+
         private void OnMapEndHandler()
         {
+            using var debug = DebugTrace.Begin();
+            debug.Log(DebugCategory.Gameplay, "map.cleanup", "started", "map_end");
             PlayerCache.Invalidate();
             MenuApi.CloseAllMenus();
             EffectManager.DestroyAllEffects(finishEffects: true);
             Tinker.ResetDroneScheduler();
+            Necromancer.CleanupAllZombies();
+            Shapeshifter.CleanupAllCameras();
             AmuletOfTheCat.ResetSilentFootstepState();
             WarcraftInvisibilityManager.Reset();
             DerivedPlayerStateManager.ClearAll();
             WeaponInsuranceService.Reset();
+            BotUltimateController?.Reset();
+            _eventSystem?.OnMapChange();
+            DebugCapture?.Stop("map_end");
             if (Config.MatchReset)
             {
+                ResetAllInMemoryProgress();
                 _database.ResetClients();
             }
             else
@@ -911,41 +1112,69 @@ namespace WarcraftPlugin
         private void OnMapStartHandler(string mapName)
         {
             PlayerCache.Invalidate();
+            _database?.ResetQueuePressureMonitor();
+            BotUltimateController?.Reset();
+            _eventSystem?.OnMapChange();
             if (Config.MatchReset)
             {
+                ResetAllInMemoryProgress();
                 _database.ResetClients();
             }
             StartSaveClientsTimer();
+            StartQueuePressureMonitor();
             WeaponInsuranceService.Reset();
         }
 
         private void OnClientPutInServerHandler(int slot)
         {
-            FireAndForget(OnClientPutInServerAsync(slot), $"client-put-in-server:{slot}");
+            PlayerCache.Invalidate();
+            var entityPtr = NativeAPI.GetEntityFromIndex(slot + 1);
+            if (entityPtr == IntPtr.Zero)
+                return;
+
+            var player = new CCSPlayerController(entityPtr);
+            Console.WriteLine($"Put in server {player.Handle}");
+            if (!player.IsValid)
+                return;
+
+            if (player.IsBot)
+            {
+                var botWcPlayer = CreateBotPlayer(player);
+                SetWcPlayer(player, botWcPlayer);
+                return;
+            }
+
+            var expectedHandle = player.Handle;
+            var steamId = (long)player.SteamID;
+            var playerName = player.GetRealPlayerName();
+            if (steamId <= 0)
+                return;
+
+            FireAndForget(OnClientPutInServerAsync(slot, player, expectedHandle, steamId, playerName), $"client-put-in-server:{slot}");
         }
 
-        private async Task OnClientPutInServerAsync(int slot)
+        private async Task OnClientPutInServerAsync(int slot, CCSPlayerController player, IntPtr expectedHandle, long steamId, string playerName)
         {
             try
             {
-                PlayerCache.Invalidate();
-                var player = new CCSPlayerController(NativeAPI.GetEntityFromIndex(slot + 1));
-                Console.WriteLine($"Put in server {player.Handle}");
-                if (!player.IsValid) return;
-
-                WarcraftPlayer wcPlayer = player.IsBot
-                    ? CreateBotPlayer(player)
-                    : await _database.LoadPlayerFromDatabase(player, XpSystem);
-
-                if (wcPlayer == null)
+                var profile = await _database.LoadPlayerProfileAsync(steamId, playerName, XpSystem, notifyDisabledClass: true);
+                if (profile == null)
                     return;
 
                 Server.NextFrame(() =>
                 {
-                    if (!player.IsValid)
+                    if (player == null || !player.IsValid || player.Handle != expectedHandle || (long)player.SteamID != steamId)
                         return;
 
+                    var wcPlayer = new WarcraftPlayer(player);
+                    wcPlayer.LoadClassInformation(profile.RaceInformation, XpSystem);
                     SetWcPlayer(player, wcPlayer);
+
+                    if (profile.WasFallbackRace)
+                    {
+                        player.PrintToChat(" " + Localizer["class.disabled", profile.FallbackDisplayName]);
+                    }
+
                     Console.WriteLine("Player just connected: " + wcPlayer);
                 });
             }
@@ -957,7 +1186,7 @@ namespace WarcraftPlugin
             }
         }
 
-        internal async Task<WarcraftPlayer> ChangeClass(CCSPlayerController player, string classInternalName)
+        internal async Task<WarcraftPlayer> ChangeClass(CCSPlayerController player, string classInternalName, bool applyPreservedItems = true)
         {
             if (player == null || !player.IsValid)
                 return null;
@@ -966,43 +1195,59 @@ namespace WarcraftPlugin
             if (warcraftPlayer == null || string.IsNullOrWhiteSpace(classInternalName))
                 return warcraftPlayer;
 
+            var expectedHandle = player.Handle;
+            if (!_classChangesInFlight.TryAdd(expectedHandle, 0))
+                return warcraftPlayer;
+
             var playerSteamId = (long)player.SteamID;
             var playerLabel = player.GetRealPlayerName();
             if (string.IsNullOrWhiteSpace(playerLabel))
                 playerLabel = $"steamid:{playerSteamId}";
 
-            var targetClass = classManager.GetAllClasses()
-                .FirstOrDefault(x => x.InternalName.Equals(classInternalName, StringComparison.OrdinalIgnoreCase));
-
-            if (targetClass == null)
-            {
-                player.PrintToChat($" Unable to switch class, '{classInternalName}' is not available.");
-                return warcraftPlayer;
-            }
-
-            if (warcraftPlayer.className.Equals(targetClass.InternalName, StringComparison.OrdinalIgnoreCase))
-            {
-                warcraftPlayer.ClearQueuedClassChange();
-                return warcraftPlayer;
-            }
-
-            var preservedItems = warcraftPlayer.Items?.Select(item => item.Clone()).ToList();
-
             var oldClassName = warcraftPlayer.className;
-
+            DebugTrace.Operation classOperation;
+            using (var debug = DebugTrace.Begin(player))
+            {
+                debug.Log(DebugCategory.Gameplay, "class.change", "requested", "class_transition");
+                classOperation = debug.Operation;
+            }
             try
             {
-                // 1. Save old class progress (Async, DB thread)
-                await FlushPlayerProgressBarrierAsync(player, "class-change");
+                var targetClass = classManager.GetAllClasses()
+                    .FirstOrDefault(x => x.InternalName.Equals(classInternalName, StringComparison.OrdinalIgnoreCase));
+
+                if (targetClass == null)
+                {
+                    player.PrintToChat($" Unable to switch class, '{classInternalName}' is not available.");
+                    return warcraftPlayer;
+                }
+
+                if (warcraftPlayer.className.Equals(targetClass.InternalName, StringComparison.OrdinalIgnoreCase))
+                {
+                    warcraftPlayer.ClearQueuedClassChange();
+                    return warcraftPlayer;
+                }
+
+                var preservedItems = warcraftPlayer.Items?.Select(item => item.Clone()).ToList();
+                PlayerProgressSnapshot oldSnapshot = default;
+                var hasOldSnapshot = !player.IsBot && PlayerProgressSnapshot.TryCreate(player, out oldSnapshot);
+
+                // 1. Save old class progress (Async, DB thread using pre-captured main-thread snapshot)
+                if (hasOldSnapshot)
+                {
+                    await _database.SaveSnapshotBarrierAsync(oldSnapshot);
+                }
 
                 // 2. Perform game state mutations on Main Thread
-                var tcs = new TaskCompletionSource<bool>();
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 Server.NextFrame(() =>
                 {
                     try
                     {
-                        if (!player.IsValid)
+                        using var debug = DebugTrace.Resume(classOperation);
+                        if (!player.IsValid || player.Handle != expectedHandle)
                         {
+                            debug.Log(DebugCategory.Gameplay, "class.change", "rejected", "connection_changed");
                             tcs.SetResult(false);
                             return;
                         }
@@ -1018,35 +1263,45 @@ namespace WarcraftPlugin
                         tcs.SetException(ex);
                     }
                 });
-                await tcs.Task;
+
+                if (!await tcs.Task)
+                    return warcraftPlayer;
 
                 // 4. Save new class to DB (Async, DB thread)
                 await _database.SaveCurrentClass(playerSteamId, playerLabel, targetClass.InternalName);
 
-                // 5. Load new class stats (Async, DB thread)
-                var refreshedPlayer = await _database.LoadPlayerFromDatabase(player, XpSystem, playerSteamId, playerLabel);
+                // 5. Load new class stats (Async, DB thread -> plain POCO)
+                var loadedProfile = await _database.LoadPlayerProfileAsync(playerSteamId, playerLabel, XpSystem, notifyDisabledClass: false);
 
-                if (refreshedPlayer == null)
+                if (loadedProfile == null)
                 {
                     Console.WriteLine($"[Warcraft] Failed to reload player after class change. Reverting.");
                     await _database.SaveCurrentClass(playerSteamId, playerLabel, oldClassName);
-                    warcraftPlayer.ClearQueuedClassChange();
 
-                    Server.NextFrame(() => player.PrintToChat($" {ChatColors.Red}Error changing class. Please try again."));
+                    Server.NextFrame(() =>
+                    {
+                        warcraftPlayer.ClearQueuedClassChange();
+                        if (player.IsValid && player.Handle == expectedHandle)
+                            player.PrintToChat($" {ChatColors.Red}Error changing class. Please try again.");
+                    });
                     return warcraftPlayer;
                 }
 
-                var applyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var applyTcs = new TaskCompletionSource<WarcraftPlayer>(TaskCreationOptions.RunContinuationsAsynchronously);
                 Server.NextFrame(() =>
                 {
                     try
                     {
-                        if (!player.IsValid)
+                        using var debug = DebugTrace.Resume(classOperation);
+                        if (!player.IsValid || player.Handle != expectedHandle || (long)player.SteamID != playerSteamId)
                         {
-                            applyTcs.SetResult(false);
+                            debug.Log(DebugCategory.Gameplay, "class.change", "rejected", "connection_changed");
+                            applyTcs.SetResult(null);
                             return;
                         }
 
+                        var refreshedPlayer = new WarcraftPlayer(player);
+                        refreshedPlayer.LoadClassInformation(loadedProfile.RaceInformation, XpSystem);
                         refreshedPlayer.ClearQueuedClassChange();
                         SetWcPlayer(player, refreshedPlayer);
 
@@ -1054,7 +1309,7 @@ namespace WarcraftPlugin
                         {
                             foreach (var storedItem in preservedItems)
                             {
-                                if (refreshedPlayer.AddItem(storedItem) && player.PawnIsAlive)
+                                if (refreshedPlayer.AddItem(storedItem) && applyPreservedItems && player.PawnIsAlive)
                                 {
                                     storedItem.Apply(player);
                                 }
@@ -1062,25 +1317,31 @@ namespace WarcraftPlugin
                         }
 
                         AbilityBenefitAnnouncer.SendRoundSummary(player, refreshedPlayer);
-                        applyTcs.SetResult(true);
+                        debug.Log(DebugCategory.Gameplay, "class.change", "applied", "class_installed");
+                        applyTcs.SetResult(refreshedPlayer);
                     }
                     catch (Exception ex)
                     {
                         applyTcs.SetException(ex);
                     }
                 });
-                await applyTcs.Task;
-                warcraftPlayer.ClearQueuedClassChange();
-                return refreshedPlayer;
+                var appliedPlayer = await applyTcs.Task;
+                return appliedPlayer ?? warcraftPlayer;
             }
             catch (Exception ex)
             {
                 PersistentLogger.Error(nameof(ChangeClass), $"ChangeClass failed for '{playerLabel}' -> '{classInternalName}'.", ex);
                 Console.WriteLine($"[WarcraftPlugin] Error in ChangeClass: {ex.Message}");
                 Console.WriteLine(ex.StackTrace);
-                Server.NextFrame(() => player.PrintToChat($" {ChatColors.Red}An error occurred while changing class."));
+                Server.NextFrame(() =>
+                {
+                    using var debug = DebugTrace.Resume(classOperation);
+                    debug.Log(DebugCategory.Gameplay, "class.change", "failed", "transition_exception");
+                    warcraftPlayer.ClearQueuedClassChange();
+                    if (player.IsValid && player.Handle == expectedHandle)
+                        player.PrintToChat($" {ChatColors.Red}An error occurred while changing class.");
+                });
 
-                warcraftPlayer.ClearQueuedClassChange();
                 try
                 {
                     await _database.SaveCurrentClass(playerSteamId, playerLabel, oldClassName);
@@ -1093,26 +1354,15 @@ namespace WarcraftPlugin
                 }
                 return warcraftPlayer;
             }
+            finally
+            {
+                _classChangesInFlight.TryRemove(expectedHandle, out _);
+            }
         }
 
-        internal void DebugLog(string message)
-        {
-            if (Config?.EnableDebugLogs != true) return;
-            var line = $"[Warcraft][DEBUG] {message}";
-            PersistentLogger.Info("Warcraft.Debug", message, mirrorConsole: false);
-            Server.PrintToConsole(line);
-            Console.WriteLine(line);
-        }
+        private void UltimatePressed(CCSPlayerController client, CommandInfo commandinfo) => TriggerUltimate(client);
 
-        internal void DebugSetModel(string context, CBaseModelEntity entity, string model)
-        {
-            if (Config?.EnableDebugLogs != true) return;
-            var handle = entity?.EntityHandle.Raw ?? 0;
-            var owner = (entity as CCSPlayerPawn)?.Controller?.Value?.PlayerName ?? string.Empty;
-            DebugLog($"{context}: SetModel '{model}' (handle {handle}, owner '{owner}')");
-        }
-
-        private void UltimatePressed(CCSPlayerController client, CommandInfo commandinfo)
+        internal void TriggerUltimate(CCSPlayerController client)
         {
             if (client == null || !client.IsValid)
                 return;
@@ -1120,6 +1370,8 @@ namespace WarcraftPlugin
             var resolution = BotControl.ResolveUltimateController(client);
             if (!resolution.Success)
             {
+                using var debug = DebugTrace.Begin(client);
+                debug.Log(DebugCategory.Abilities, "ultimate", "rejected", "bot_control_unavailable", new(Ability: 3));
                 client.PrintToCenter(" Warcraft bot control is not ready yet.");
                 client.PlayLocalSound("sounds/common/talk.vsnd");
                 PersistentLogger.Error(
@@ -1129,10 +1381,13 @@ namespace WarcraftPlugin
             }
 
             var abilityController = resolution.Controller;
+            using var cast = DebugTrace.Begin(abilityController);
+            cast.Log(DebugCategory.Abilities, "ultimate", "requested", "player_command", new(Ability: 3));
 
             // CRITICAL FIX: Prevent dead players from using ultimate abilities
             if (!abilityController.IsAlive())
             {
+                cast.Log(DebugCategory.Abilities, "ultimate", "rejected", "not_alive", new(Ability: 3));
                 client.PrintToCenter(" You must be alive to use your ultimate!");
                 client.PlayLocalSound("sounds/common/talk.vsnd");
                 return;
@@ -1145,6 +1400,7 @@ namespace WarcraftPlugin
             var warcraftClass = warcraftPlayer?.GetClass();
             if (warcraftPlayer == null || warcraftClass == null)
             {
+                cast.Log(DebugCategory.Abilities, "ultimate", "rejected", "profile_unavailable", new(Ability: 3));
                 client.PrintToCenter(" Warcraft data is not ready yet.");
                 client.PlayLocalSound("sounds/common/talk.vsnd");
                 PersistentLogger.Error(
@@ -1153,18 +1409,15 @@ namespace WarcraftPlugin
                 return;
             }
 
-            DebugLog(
-                $"Ultimate resolved: client='{client.GetRealPlayerName()}' clientHandle={client.Handle} controllingBot={client.ControllingBot} " +
-                $"abilityOwner='{abilityController.GetRealPlayerName()}' abilityOwnerHandle={abilityController.Handle} " +
-                $"class='{warcraftClass.InternalName}' pawnHandle={abilityController.PlayerPawn?.Value?.Handle ?? IntPtr.Zero}");
-
             if (warcraftPlayer.GetAbilityLevel(3) < 1)
             {
+                cast.Log(DebugCategory.Abilities, "ultimate", "rejected", "not_learned", new(Ability: 3));
                 client.PrintToCenter(" " + Localizer["no.ultimate"]);
                 client.PlayLocalSound("sounds/common/talk.vsnd");
             }
             else if (!warcraftClass.IsAbilityReady(3))
             {
+                cast.Log(DebugCategory.Abilities, "ultimate", "rejected", "on_cooldown", new(Ability: 3));
                 client.PrintToCenter(" " + Localizer["ultimate.countdown", Math.Ceiling(warcraftClass.AbilityCooldownRemaining(3))]);
                 client.PlayLocalSound("sounds/common/talk.vsnd");
             }
@@ -1196,6 +1449,7 @@ namespace WarcraftPlugin
 
         public override void Unload(bool hotReload)
         {
+            DebugCapture?.Stop("unload");
             PersistentLogger.Info(nameof(WarcraftPlugin), $"Unloading {ModuleName} v{ModuleVersion} (hotReload={hotReload}).", mirrorConsole: true);
             foreach (var player in Utilities.GetPlayers())
             {
@@ -1208,13 +1462,19 @@ namespace WarcraftPlugin
             EffectManager?.Dispose();
             PerformanceDiagnostics?.Dispose();
             Tinker.ResetDroneScheduler();
+            Necromancer.CleanupAllZombies();
+            Shapeshifter.CleanupAllCameras();
             AmuletOfTheCat.ResetSilentFootstepState();
             WarcraftInvisibilityManager.Reset();
+            DerivedPlayerStateManager.ClearAll();
+            WeaponInsuranceService.Reset();
+            PlayerCache.Invalidate();
             CooldownManager?.Dispose();
             BotUltimateController?.Dispose();
             AdvertManager?.Cancel();
             _saveClientsTimer?.Kill();
             _queuePressureTimer?.Kill();
+            classManager?.Dispose();
             FlushDirtyPlayersBarrier("unload", TimeSpan.FromSeconds(3));
             _database?.Dispose();
             VolumeFix.Unload();

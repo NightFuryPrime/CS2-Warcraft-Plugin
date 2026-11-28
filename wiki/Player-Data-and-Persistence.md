@@ -80,12 +80,11 @@ When a human player connects:
 
 1. The plugin checks for a valid non-bot controller.
 2. If there is a dirty pending snapshot for the same SteamID, it flushes that snapshot first.
-3. The `players` row is created if missing, using the configured default race.
-4. If the stored race is disabled or missing, the player is moved back to the default race.
-5. The `raceinformation` row for the active race is created if missing.
-6. A new `WarcraftPlayer` is built and loaded from the database row.
-7. The active `WarcraftClass` is instantiated and attached to the player.
-8. The live player object is stored in `WarcraftPlayers`.
+3. `SqliteDispatcher` runs SQLite reads/writes off-thread and returns a pure-data `LoadedPlayerProfile`.
+4. The `players` row is created if missing, using the configured default race.
+5. If the stored race is disabled or missing, the player is moved back to the default race.
+6. The `raceinformation` row for the active race is created if missing.
+7. On the game thread (`Server.NextFrame`), the plugin revalidates controller handle and SteamID, constructs `WarcraftPlayer` and `WarcraftClass`, and inserts the live object into `WarcraftPlayers`.
 
 ## Dirty snapshot flow
 
@@ -96,15 +95,15 @@ Player progress writes use a write-behind model:
 3. `PlayerProgressSnapshot.TryCreate(...)` captures stable scalar values from the live player.
 4. `PersistenceCoordinator` stores the newest dirty snapshot per SteamID and assigns a version.
 5. Flush operations write snapshots through `SqliteDispatcher`.
-6. A dirty entry is removed only if the flushed version is still the latest version for that SteamID.
+6. `PersistenceCoordinator.CompleteFlush` checks the flushed version atomically and removes the dirty entry only if that flushed version is still the latest version for that SteamID.
 
-This version check prevents an older flush from deleting a newer dirty update that arrived while the database worker was busy.
+This atomic version check prevents an older flush from deleting a newer dirty update that arrived while the database worker was busy.
 
 ## SQLite dispatcher
 
-`SqliteDispatcher` serializes database work onto one worker with one SQLite connection. This keeps database writes ordered and avoids doing SQLite work directly on hot gameplay paths.
+`SqliteDispatcher` serializes database work onto one worker with one SQLite connection, draining pending operations cleanly on shutdown. This keeps database writes ordered and avoids doing SQLite work directly on hot gameplay paths.
 
-The dispatcher exposes queue depth through `PendingQueueDepth`. Database flush logs include elapsed time, remaining dirty count, and queue depth so maintainers can spot persistence pressure.
+The dispatcher exposes queue depth through `PendingQueueDepth`. Database flush logs include elapsed time, remaining dirty count, and queue depth so maintainers can spot persistence pressure. When `MatchReset` is active, map transitions also invoke `ResetAllInMemoryProgress()` to clear live player progress alongside SQLite rows.
 
 ## Save triggers
 

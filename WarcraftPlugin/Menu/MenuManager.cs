@@ -8,14 +8,17 @@ namespace WarcraftPlugin.Menu;
 
 internal static class MenuManager
 {
-    internal static void OpenMainMenu(CCSPlayerController player, Menu menu, int selectedOptionIndex = 0)
+    internal static void OpenMainMenu(CCSPlayerController player, Menu menu, int? selectedOptionIndex = null)
     {
-        if (player == null || menu == null)
+        if (player == null || !player.IsValid || menu == null)
             return;
 
         var plugin = WarcraftPlugin.Instance;
         var preference = plugin.GetMenuPreference(player);
         var title = MenuText.ApplyScale(menu.Title, preference.Scale);
+        if (preference.Type is WarcraftMenuType.ChatMenu or WarcraftMenuType.ConsoleMenu)
+            title = MenuText.ToPlainText(title);
+
         BaseMenu renderedMenu = MenuApi.MenuByType(preference.Type.ToString(), title, plugin);
         renderedMenu.MenuTime = 0;
         renderedMenu.ExitButton = true;
@@ -34,6 +37,9 @@ internal static class MenuManager
 
             ItemOption item = renderedMenu.AddItem(display, (p, _) =>
             {
+                if (p == null || !p.IsValid)
+                    return;
+
                 option.OnChoose?.Invoke(p, option);
             });
 
@@ -43,7 +49,10 @@ internal static class MenuManager
         if (renderedMenu.ItemOptions.Count == 0)
             return;
 
-        renderedMenu.DisplayAt(player, selectedOptionIndex, 0);
+        if (selectedOptionIndex.HasValue)
+            renderedMenu.DisplayAt(player, selectedOptionIndex.Value, 0);
+        else
+            renderedMenu.Display(player, 0);
     }
 
     internal static void CloseMenu(CCSPlayerController player)

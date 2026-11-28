@@ -92,8 +92,13 @@ namespace WarcraftPlugin.Helpers
 
         public static Box3d ToBox(this CCollisionProperty collision, Vector worldPosition)
         {
-            Vector worldCenter = worldPosition.Clone().Add(z: collision.Mins.Z + (collision.Maxs.Z - collision.Mins.Z) / 2);
-            return CreateBoxAroundPoint(worldCenter, collision.Maxs.X * 2, collision.Maxs.Y * 2, collision.Maxs.Z);
+            var centerX = worldPosition.X + (collision.Mins.X + collision.Maxs.X) * 0.5f;
+            var centerY = worldPosition.Y + (collision.Mins.Y + collision.Maxs.Y) * 0.5f;
+            var centerZ = worldPosition.Z + (collision.Mins.Z + collision.Maxs.Z) * 0.5f;
+            var sizeX = Math.Abs(collision.Maxs.X - collision.Mins.X);
+            var sizeY = Math.Abs(collision.Maxs.Y - collision.Mins.Y);
+            var sizeZ = Math.Abs(collision.Maxs.Z - collision.Mins.Z);
+            return CreateBoxAroundPoint(new Vector(centerX, centerY, centerZ), sizeX, sizeY, sizeZ);
         }
 
         public static Vector Add(this Vector vector, float x = 0, float y = 0, float z = 0)

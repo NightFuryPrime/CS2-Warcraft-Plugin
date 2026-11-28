@@ -5,6 +5,7 @@
 - [Items and Shop](Items-and-Shop)
 - [Commands and Binds](Commands-and-Binds)
 - [Server Configuration](Server-Configuration)
+- [Debugging and Troubleshooting](Debugging-and-Troubleshooting)
 - [Technical Behavior](Technical-Behavior)
 - [Developer Guide](Developer-Guide)
 - [Player Data and Persistence](Player-Data-and-Persistence)

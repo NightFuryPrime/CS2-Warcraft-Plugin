@@ -4,7 +4,6 @@ using CounterStrikeSharp.API.Modules.Utils;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Linq;
 using WarcraftPlugin.Core;
 using WarcraftPlugin.Core.Effects;
 using WarcraftPlugin.Core.Effects.Shared;
@@ -17,8 +16,10 @@ namespace WarcraftPlugin.Classes
     internal class Hammerstorm : WarcraftClass
     {
         private const string WarcrySpeedKey = "hammerstorm-warcry";
+        private const string WarcryHealthKey = "hammerstorm-warcry-hp";
         private bool _godStrength;
         private int _godStrengthDamage;
+        private bool _isProcessingCleave;
         public override string DisplayName => "Hammerstorm";
         public override Color DefaultColor => Color.Gold;
 
@@ -51,24 +52,23 @@ namespace WarcraftPlugin.Classes
         {
             Server.NextFrame(() =>
             {
-                if (!Player.IsValid || !Player.IsAlive()) return;
-                var pawn = Player.PlayerPawn?.Value;
-                if (pawn == null) return;
+                if (Player.GetWarcraftPlayer()?.GetClass() != this || !TryGetAlivePawn(out var pawn)) return;
 
                 var level = WarcraftPlayer.GetAbilityLevel(2);
-                var speed = 1f;
                 if (level > 0)
                 {
                     var healthBonus = GetWarcryHealthBonus(level);
-                    Player.SetHp(pawn.Health + healthBonus);
-                    speed += 0.06f + (level * 0.03f);
-                    SetVelocityAdditive(WarcrySpeedKey, speed - 1f);
+                    SetMaxHealthBonus(WarcryHealthKey, healthBonus);
+                    SetVelocityAdditive(WarcrySpeedKey, 0.06f + (level * 0.03f));
+                    RefreshDerivedPlayerState();
+                    Player.SetHp(pawn.MaxHealth);
                 }
                 else
                 {
+                    RemoveDerivedContribution(WarcryHealthKey);
                     RemoveDerivedContribution(WarcrySpeedKey);
+                    RefreshDerivedPlayerState();
                 }
-                RefreshDerivedPlayerState();
             });
         }
 
@@ -76,24 +76,34 @@ namespace WarcraftPlugin.Classes
 
         private void PlayerHurtOther(EventPlayerHurtOther @event)
         {
+            if (_isProcessingCleave || Warcraft.SuppressesWeaponOnHitProcs) return;
+
             var attacker = @event.Attacker;
             var victim = @event.Userid;
-            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive()) return;
+            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive() || victim.AllyOf(Player) || victim.Handle == Player.Handle) return;
+            if (@event.DmgHealth <= 0) return;
+
+            var victimPawn = victim.PlayerPawn?.Value;
+            if (victimPawn == null || !victimPawn.IsValid) return;
+            var victimOrigin = victimPawn.AbsOrigin.Clone();
 
             var stormLevel = WarcraftPlayer.GetAbilityLevel(0);
             if (stormLevel > 0 && Warcraft.RollChance(25))
             {
                 var radius = 50 + 10 * stormLevel;
                 var stunned = 0;
-                foreach (var enemy in PlayerCache.GetPlayers().Where(x => x.PawnIsAlive && x.Team != Player.Team))
+                var abilityName = GetAbility(0).DisplayName;
+                foreach (var enemy in PlayerCache.GetPlayers())
                 {
-                    var enemyPawn = enemy.PlayerPawn?.Value;
-                    var victimPawn = victim.PlayerPawn?.Value;
-                    if (enemyPawn == null || victimPawn == null) continue;
+                    if (enemy == null || !enemy.IsAlive() || enemy.AllyOf(Player))
+                        continue;
 
-                    if ((enemyPawn.AbsOrigin - victimPawn.AbsOrigin).Length() <= radius)
+                    var enemyPawn = enemy.PlayerPawn?.Value;
+                    if (enemyPawn == null || !enemyPawn.IsValid || enemyPawn.AbsOrigin == null) continue;
+
+                    if ((enemyPawn.AbsOrigin - victimOrigin).Length() <= radius)
                     {
-                        enemy.Stun(0.3f, Player, GetAbility(0).DisplayName);
+                        enemy.Stun(0.3f, Player, null);
                         stunned++;
                     }
                 }
@@ -103,11 +113,10 @@ namespace WarcraftPlugin.Classes
                     Player.PrintToChat($" {ChatColors.Gold}[Storm Bolt]{ChatColors.Default} stunned {stunned} enemies.");
                 }
 
-                var victimPawnForParticle = victim.PlayerPawn?.Value;
-                if (victimPawnForParticle != null)
+                if (victimPawn.IsValid)
                 {
                     var particle = Warcraft.SpawnParticle(victim.EyePosition(-20), "particles/ui/ui_experience_award_innerpoint.vpcf", 1);
-                    particle?.SetParent(victimPawnForParticle);
+                    particle?.SetParent(victimPawn);
                 }
             }
 
@@ -115,33 +124,46 @@ namespace WarcraftPlugin.Classes
             if (cleaveLevel > 0 && Warcraft.RollChance(25))
             {
                 var splashPct = 0.1f + 0.05f * cleaveLevel;
-                var radius = 150;
+                const float radius = 150f;
                 float totalBonus = 0;
-                foreach (var enemy in PlayerCache.GetPlayers().Where(x => x.PawnIsAlive && x.Team != Player.Team && x.UserId != victim.UserId))
-                {
-                    var enemyPawn = enemy.PlayerPawn?.Value;
-                    var victimPawn = victim.PlayerPawn?.Value;
-                    if (enemyPawn == null || victimPawn == null) continue;
+                var abilityName = GetAbility(1).DisplayName;
+                var bonus = @event.DmgHealth * splashPct;
 
-                    if ((enemyPawn.AbsOrigin - victimPawn.AbsOrigin).Length() <= radius)
+                if (bonus > 0)
+                {
+                    _isProcessingCleave = true;
+                    try
                     {
-                        var bonus = @event.DmgHealth * splashPct;
-                        var abilityName = GetAbility(1).DisplayName;
-                        enemy.TakeDamage(bonus, Player, KillFeedIcon.hammer, abilityName: abilityName);
-                        totalBonus += bonus;
+                        foreach (var enemy in PlayerCache.GetPlayers())
+                        {
+                            if (enemy == null || !enemy.IsAlive() || enemy.AllyOf(Player) || enemy.Handle == victim.Handle)
+                                continue;
+
+                            var enemyPawn = enemy.PlayerPawn?.Value;
+                            if (enemyPawn == null || !enemyPawn.IsValid || enemyPawn.AbsOrigin == null) continue;
+
+                            if ((enemyPawn.AbsOrigin - victimOrigin).Length() <= radius)
+                            {
+                                enemy.TakeDamage(bonus, Player, KillFeedIcon.hammer, abilityName: null, damageKind: DamageKind.Cleave);
+                                totalBonus += bonus;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _isProcessingCleave = false;
                     }
                 }
 
                 if (totalBonus > 0)
                 {
-                    Player.PrintToChat($" {ChatColors.Gold}[Great Cleave]{ChatColors.Default} dealt {Math.Round(totalBonus, 1)} bonus damage.");
+                    Player.PrintToChat($" {ChatColors.Gold}[Great Cleave]{ChatColors.Default} dealt {MathF.Round(totalBonus, 1)} bonus damage.");
                 }
 
-                var victimPawnForParticle = victim.PlayerPawn?.Value;
-                if (victimPawnForParticle != null)
+                if (victimPawn.IsValid)
                 {
                     var particle = Warcraft.SpawnParticle(victim.EyePosition(-20), "particles/explosions_fx/explosion_hegrenade_water_ripple.vpcf", 1);
-                    particle?.SetParent(victimPawnForParticle);
+                    particle?.SetParent(victimPawn);
                 }
             }
 
@@ -171,16 +193,18 @@ namespace WarcraftPlugin.Classes
 
             public override void OnStart()
             {
+                if (!TryGetAliveOwnerPawn(out var ownerPawn))
+                {
+                    Destroy();
+                    return;
+                }
+
                 _class._godStrength = true;
                 _class._godStrengthDamage = 0;
                 Owner.Blind(Duration - 3, Color.FromArgb(50, 255, 20, 0));
 
-                var ownerPawn = Owner.PlayerPawn?.Value;
-                if (ownerPawn != null)
-                {
-                    _particle = Warcraft.SpawnParticle(Owner.EyePosition(-20), "particles/maps/de_dust/dust_burning_engine_fire_glow.vpcf", Duration);
-                    _particle?.SetParent(ownerPawn);
-                }
+                _particle = Warcraft.SpawnParticle(Owner.EyePosition(-20), "particles/maps/de_dust/dust_burning_engine_fire_glow.vpcf", Duration);
+                _particle?.SetParent(ownerPawn);
             }
 
             public override void OnTick() { }
@@ -188,11 +212,14 @@ namespace WarcraftPlugin.Classes
             public override void OnFinish()
             {
                 _class._godStrength = false;
-                if (_class._godStrengthDamage > 0)
+                if (Owner?.IsValid == true)
                 {
-                    Owner.PrintToChat($" {ChatColors.Gold}[Gods Strength]{ChatColors.Default} added {_class._godStrengthDamage} bonus damage.");
+                    if (_class._godStrengthDamage > 0)
+                    {
+                        Owner.PrintToChat($" {ChatColors.Gold}[Gods Strength]{ChatColors.Default} added {_class._godStrengthDamage} bonus damage.");
+                    }
+                    Owner.Unblind();
                 }
-                Owner.Unblind();
                 _particle.RemoveIfValid();
             }
         }

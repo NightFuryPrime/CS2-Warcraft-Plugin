@@ -38,24 +38,39 @@ namespace WarcraftPlugin.Core
                 WarcraftPlugin.Instance.RemoveListener(_tickListener);
                 _tickListener = null;
             }
+            Reset();
+        }
+
+        internal void Reset()
+        {
+            _nextThinkTime = 0f;
             _nextBotEvaluation.Clear();
             _botsScratch.Clear();
             _liveBotHandles.Clear();
             _staleBotHandles.Clear();
         }
 
+        internal bool IsSuspended { get; set; }
+
         private void DriveBotUltimates()
         {
+            if (IsSuspended)
+                return;
+
             using var measurement = WarcraftPlugin.Instance?.PerformanceDiagnostics?.Measure(PerformanceMetric.BotUltimateTick) ?? default;
-            if (Server.CurrentTime < _nextThinkTime) return;
-            _nextThinkTime = Server.CurrentTime + 0.25f;
+            var now = Server.CurrentTime;
+            if (now < _nextThinkTime && _nextThinkTime - now <= 5f) return;
+            _nextThinkTime = now + 0.25f;
 
             var players = PlayerCache.GetPlayers();
             _botsScratch.Clear();
             foreach (var player in players)
             {
-                if (player.IsBot && !player.ControllingBot && player.PawnIsAlive)
+                if (player != null && player.IsValid && player.IsBot && !player.ControllingBot &&
+                    player.PawnIsAlive && !BotControl.IsControlledByAnyPlayer(player))
+                {
                     _botsScratch.Add(player);
+                }
             }
 
             if (_nextBotEvaluation.Count > _botsScratch.Count)
@@ -106,13 +121,14 @@ namespace WarcraftPlugin.Core
                 ["hammerstorm"] = (bot, _, cls) => TryBurst(bot, cls, 600f, 0.45f),
                 ["mage"] = (bot, _, cls) => TryMageDash(bot, cls),
                 ["necromancer"] = (bot, _, cls) => TrySummon(bot, cls, 1100f),
-                ["paladin"] = (bot, _, cls) => TryRevive(bot, cls),
+                ["paladin"] = (bot, _, cls) => cls is Classes.Paladin paladin && !paladin.HasUsedDivineResurrection && TryRevive(bot, cls),
                 ["death_weaver"] = (bot, _, cls) => TryRevive(bot, cls),
                 ["ranger"] = (bot, _, cls) => TryArrowstorm(bot, cls),
+                ["rogue"] = static (_, _, _) => false,
                 ["sacred_warrior"] = (bot, _, cls) => TryLifeBreak(bot, cls),
                 ["shadowblade"] = (bot, _, cls) => TryBurst(bot, cls, 500f, 0.55f),
                 ["silent_assassin"] = (bot, _, cls) => TryBurst(bot, cls, 420f, 0.65f),
-                ["shapeshifter"] = (bot, _, cls) => TryBurst(bot, cls, 450f, 0.45f),
+                ["shapeshifter"] = static (_, _, _) => false,
                 ["tinker"] = (bot, _, cls) => TrySummon(bot, cls, 1000f)
             };
         }
@@ -122,7 +138,7 @@ namespace WarcraftPlugin.Core
             var now = Server.CurrentTime;
             var handle = bot.Handle;
 
-            if (!_nextBotEvaluation.TryGetValue(handle, out var next) || now >= next)
+            if (!_nextBotEvaluation.TryGetValue(handle, out var next) || now >= next || next - now > 30f)
             {
                 _nextBotEvaluation[handle] = now + 1.2f;
                 return true;
@@ -151,21 +167,30 @@ namespace WarcraftPlugin.Core
         {
             target = null;
             var pawn = bot.PlayerPawn?.Value;
-            if (pawn == null) return false;
+            if (pawn == null || !pawn.IsValid) return false;
 
             var origin = pawn.AbsOrigin;
+            if (origin == null) return false;
+
+            var botEye = bot.EyePosition();
             var rangeSq = range * range;
             var best = rangeSq;
 
             foreach (var candidate in PlayerCache.GetPlayers())
             {
                 if (!candidate.IsAlive() || candidate.Team == bot.Team || candidate.Handle == bot.Handle) continue;
+                if (WarcraftInvisibilityManager.IsInvisible(candidate)) continue;
+
                 var candidatePawn = candidate.PlayerPawn?.Value;
-                if (candidatePawn == null) continue;
+                if (candidatePawn == null || !candidatePawn.IsValid || candidatePawn.AbsOrigin == null) continue;
 
                 var distSq = DistanceSquared(origin, candidatePawn.AbsOrigin);
                 if (distSq < best)
                 {
+                    var trace = RayTracer.TraceLine(botEye, candidate.EyePosition(), pawn);
+                    if (!trace.Reaches(candidatePawn.Handle))
+                        continue;
+
                     best = distSq;
                     target = candidate;
                 }

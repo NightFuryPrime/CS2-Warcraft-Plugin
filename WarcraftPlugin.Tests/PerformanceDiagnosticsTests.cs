@@ -28,7 +28,7 @@ public class PerformanceDiagnosticsTests
     }
 
     [Fact]
-    public void SampleBufferKeepsAggregateStatisticsWhenTheP95RingIsFull()
+    public void SampleBufferOverwritesOldestPercentileSamplesWhenTheP95RingWraps()
     {
         var buffer = new PerformanceSampleBuffer(samplesPerMetric: 2);
         buffer.Record(PerformanceMetric.DroneTick, 10);
@@ -41,7 +41,29 @@ public class PerformanceDiagnosticsTests
         Assert.Equal(3, result.Count);
         Assert.Equal(130d * tickToMilliseconds / 3d, result.AverageMilliseconds, precision: 10);
         Assert.Equal(100d * tickToMilliseconds, result.MaxMilliseconds, precision: 10);
-        Assert.Equal(20d * tickToMilliseconds, result.P95Milliseconds, precision: 10);
+        Assert.Equal(100d * tickToMilliseconds, result.P95Milliseconds, precision: 10);
+    }
+
+    [Fact]
+    public void SampleBufferContinuesUpdatingP95PastDefault8192RingCapacity()
+    {
+        var buffer = new PerformanceSampleBuffer(samplesPerMetric: 8192);
+        for (int i = 0; i < 8192; i++)
+        {
+            buffer.Record(PerformanceMetric.EffectTick, 10);
+        }
+
+        for (int i = 0; i < 8192; i++)
+        {
+            buffer.Record(PerformanceMetric.EffectTick, 250);
+        }
+
+        var result = buffer.GetStatistics(PerformanceMetric.EffectTick);
+        var tickToMilliseconds = 1000d / Stopwatch.Frequency;
+
+        Assert.Equal(16384, result.Count);
+        Assert.Equal(250d * tickToMilliseconds, result.P95Milliseconds, precision: 10);
+        Assert.Equal(250d * tickToMilliseconds, result.MaxMilliseconds, precision: 10);
     }
 
     [Fact]

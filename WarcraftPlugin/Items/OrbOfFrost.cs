@@ -25,35 +25,70 @@ internal class OrbOfFrost : ShopItem
 
     internal override void OnPlayerHurtOther(EventPlayerHurtOther @event)
     {
+        if (@event.DmgHealth <= 0) return;
         if (@event.Attacker == null || !@event.Attacker.IsAlive()) return;
         if (@event.Userid == null || !@event.Userid.IsAlive()) return;
 
-        if (Warcraft.RollChance((float)(SlowChance * 100)))
+        if (Warcraft.RollChance(SlowChance * 100f))
         {
-            new FrostSlowEffect(@event.Attacker, @event.Userid, SlowDuration, SlowModifier).Start();
+            FrostSlowEffect.ApplyOrRefresh(@event.Attacker, @event.Userid, SlowDuration, SlowModifier);
         }
     }
 
-    private class FrostSlowEffect(CCSPlayerController owner, CCSPlayerController victim, float duration, float slowModifier)
-        : WarcraftEffect(owner, duration, onTickInterval: 0f)
+    private sealed class FrostSlowEffect(CCSPlayerController attacker, CCSPlayerController victim, float duration, float slowModifier)
+        : WarcraftEffect(victim, duration, onTickInterval: 0f)
     {
-        private readonly CCSPlayerController _victim = victim;
+        private string _attackerName = attacker?.GetRealPlayerName() ?? string.Empty;
+        private float _slowModifier = slowModifier;
+
+        internal static void ApplyOrRefresh(CCSPlayerController attacker, CCSPlayerController victim, float duration, float slowModifier)
+        {
+            var effects = WarcraftPlugin.Instance?.EffectManager?.GetEffects();
+            if (effects != null)
+            {
+                for (int i = 0; i < effects.Count; i++)
+                {
+                    if (effects[i] is FrostSlowEffect existing && existing.Owner?.Handle == victim?.Handle)
+                    {
+                        existing.Refresh(attacker, duration, slowModifier);
+                        return;
+                    }
+                }
+            }
+
+            new FrostSlowEffect(attacker, victim, duration, slowModifier).Start();
+        }
+
+        private void Refresh(CCSPlayerController attacker, float duration, float slowModifier)
+        {
+            Duration = duration;
+            RemainingDuration = duration;
+            _slowModifier = Math.Min(_slowModifier, slowModifier);
+            _attackerName = attacker?.GetRealPlayerName() ?? _attackerName;
+            if (Owner.TryGetAlivePawn(out _))
+            {
+                SetVelocityMultiplier(Owner, _slowModifier, "frost");
+                RefreshPlayerState(Owner);
+            }
+        }
 
         public override void OnStart()
         {
-            if (!_victim.TryGetAlivePawn(out _)) return;
-            SetMaxSpeedMultiplier(_victim, slowModifier, "frost");
-            SetVelocityMultiplier(_victim, slowModifier, "frost");
-            RefreshPlayerState(_victim);
-            _victim.PrintToChat($" {ShopItem.Localizer["item.orb_of_frost.slowed", Owner.PlayerName]}");
+            if (!TryGetAliveOwnerPawn(out _)) return;
+            SetVelocityMultiplier(Owner, _slowModifier, "frost");
+            RefreshPlayerState(Owner);
+            Owner.PrintToChat($" {ShopItem.Localizer["item.orb_of_frost.slowed", _attackerName]}");
         }
 
         public override void OnTick() { }
 
         public override void OnFinish()
         {
-            RemoveStateContributions(_victim, "frost");
-            RefreshPlayerState(_victim);
+            if (Owner?.IsValid == true)
+            {
+                RemoveStateContributions(Owner, "frost");
+                RefreshPlayerState(Owner);
+            }
         }
     }
 }

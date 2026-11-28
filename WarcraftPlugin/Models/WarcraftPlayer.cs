@@ -9,11 +9,12 @@ namespace WarcraftPlugin.Models
 {
     public class WarcraftPlayer
     {
-        internal int Index => Player?.Slot ?? 0;
+        internal int Index => Player?.IsValid == true ? Player.Slot : Math.Max(0, CapturedSlot);
         internal int CapturedSlot { get; }
         internal IntPtr CapturedHandle { get; }
         internal ulong CapturedSteamId { get; }
-        internal bool IsMaxLevel => currentLevel == WarcraftPlugin.MaxLevel;
+        internal string CapturedName { get; set; } = string.Empty;
+        internal bool IsMaxLevel => currentLevel >= WarcraftPlugin.MaxLevel;
         internal CCSPlayerController GetPlayer() => Player;
 
         internal CCSPlayerController Player { get; init; }
@@ -38,22 +39,33 @@ namespace WarcraftPlugin.Models
         internal WarcraftPlayer(CCSPlayerController player)
         {
             Player = player;
-            CapturedSlot = player?.Slot ?? -1;
-            CapturedHandle = player?.Handle ?? IntPtr.Zero;
-            CapturedSteamId = player?.SteamID ?? 0;
+            if (player != null && player.IsValid)
+            {
+                CapturedSlot = player.Slot;
+                CapturedHandle = player.Handle;
+                CapturedSteamId = player.SteamID;
+                CapturedName = player.GetRealPlayerName();
+            }
+            else
+            {
+                CapturedSlot = -1;
+                CapturedHandle = IntPtr.Zero;
+                CapturedSteamId = 0;
+                CapturedName = string.Empty;
+            }
         }
 
         internal void LoadClassInformation(ClassInformation dbRace, XpSystem xpSystem)
         {
-            currentLevel = dbRace.CurrentLevel;
-            currentXp = dbRace.CurrentXp;
+            currentLevel = Math.Clamp(dbRace.CurrentLevel, 0, WarcraftPlugin.MaxLevel);
+            currentXp = Math.Max(0, dbRace.CurrentXp);
             className = dbRace.RaceName;
-            amountToLevel = xpSystem.GetXpForLevel(currentLevel);
+            amountToLevel = currentLevel >= WarcraftPlugin.MaxLevel ? 0 : xpSystem.GetXpForLevel(currentLevel);
 
-            _abilityLevels[0] = dbRace.Ability1Level;
-            _abilityLevels[1] = dbRace.Ability2Level;
-            _abilityLevels[2] = dbRace.Ability3Level;
-            _abilityLevels[3] = dbRace.Ability4Level;
+            _abilityLevels[0] = Math.Clamp(dbRace.Ability1Level, 0, GetMaxAbilityLevel(0));
+            _abilityLevels[1] = Math.Clamp(dbRace.Ability2Level, 0, GetMaxAbilityLevel(1));
+            _abilityLevels[2] = Math.Clamp(dbRace.Ability3Level, 0, GetMaxAbilityLevel(2));
+            _abilityLevels[3] = Math.Clamp(dbRace.Ability4Level, 0, GetMaxAbilityLevel(3));
 
             _class = WarcraftPlugin.Instance.classManager.InstantiateClassByName(className);
             _class.WarcraftPlayer = this;
@@ -75,7 +87,7 @@ namespace WarcraftPlugin.Models
 
         public int GetAbilityLevel(int abilityIndex)
         {
-            if (abilityIndex >= _abilityLevels.Count)
+            if (abilityIndex < 0 || abilityIndex >= _abilityLevels.Count)
                 return 0;
             return _abilityLevels[abilityIndex];
         }
@@ -87,7 +99,10 @@ namespace WarcraftPlugin.Models
 
         public void SetAbilityLevel(int abilityIndex, int value)
         {
-            _abilityLevels[abilityIndex] = value;
+            if (abilityIndex < 0 || abilityIndex >= _abilityLevels.Count)
+                return;
+
+            _abilityLevels[abilityIndex] = Math.Clamp(value, 0, GetMaxAbilityLevel(abilityIndex));
         }
 
         public WarcraftClass GetClass()
@@ -117,13 +132,35 @@ namespace WarcraftPlugin.Models
         {
             return DesiredClassReadyForNextSpawn &&
                    !string.IsNullOrWhiteSpace(DesiredClass) &&
-                   !DesiredClass.Equals(currentClassName, System.StringComparison.OrdinalIgnoreCase);
+                   !DesiredClass.Equals(currentClassName, StringComparison.OrdinalIgnoreCase);
         }
 
-        public void GrantAbilityLevel(int abilityIndex)
+        public bool GrantAbilityLevel(int abilityIndex)
         {
-            Player.PlayLocalSound("sounds/buttons/button9.vsnd");
+            if (abilityIndex < 0 || abilityIndex >= _abilityLevels.Count)
+                return false;
+
+            var wcClass = GetClass();
+            if (wcClass != null && abilityIndex >= wcClass.Abilities.Count)
+                return false;
+
+            if (AbilityProgression.GetFreeSkillPoints(this) <= 0)
+                return false;
+
+            var maxAbilityLevel = GetMaxAbilityLevel(abilityIndex);
+            if (_abilityLevels[abilityIndex] >= maxAbilityLevel)
+                return false;
+
+            if (abilityIndex == UltimateAbilityIndex && !IsMaxLevel)
+                return false;
+
+            if (Player != null && Player.IsValid && !Player.IsBot)
+            {
+                Player.PlayLocalSound("sounds/buttons/button9.vsnd");
+            }
+
             _abilityLevels[abilityIndex] += 1;
+            return true;
         }
     }
 }

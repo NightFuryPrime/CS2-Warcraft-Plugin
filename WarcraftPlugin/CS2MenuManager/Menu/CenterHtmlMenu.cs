@@ -45,6 +45,8 @@ public class CenterHtmlMenu(string title, BasePlugin plugin) : BaseMenu(title, p
 /// </summary>
 public class CenterHtmlMenuInstance : BaseMenuInstance
 {
+    private string _displayString = string.Empty;
+
     /// <summary>
     /// Gets the number of items displayed per page.
     /// </summary>
@@ -58,7 +60,16 @@ public class CenterHtmlMenuInstance : BaseMenuInstance
     /// <summary>
     /// Gets a value indicating whether the menu has a next button.
     /// </summary>
-    protected override bool HasNextButton => Menu.ItemOptions.Count > NumPerPage + 1 && CurrentOffset + NumPerPage < Menu.ItemOptions.Count;
+    protected override bool HasNextButton
+    {
+        get
+        {
+            int capacityIfLastPage = ((CenterHtmlMenu)Menu).CenterHtmlMenu_InlinePageOptions
+                ? ((HasExitButton || HasPrevButton) ? NumPerPage + 1 : NumPerPage + 2)
+                : (NumPerPage + (HasPrevButton ? 0 : 1) + 1);
+            return CurrentOffset + capacityIfLastPage < Menu.ItemOptions.Count;
+        }
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CenterHtmlMenuInstance"/> class.
@@ -70,7 +81,7 @@ public class CenterHtmlMenuInstance : BaseMenuInstance
         if (Menu is CenterHtmlMenu { CenterHtmlMenu_MaxOptionLength: > 0 } centerHtmlMenu)
             Menu.ItemOptions.ForEach(option => option.Text = option.Text.TruncateHtml(centerHtmlMenu.CenterHtmlMenu_MaxOptionLength));
 
-        Menu.Plugin.RegisterListener<OnTick>(Display);
+        Menu.Plugin.RegisterListener<OnTick>(OnTick);
     }
 
     /// <summary>
@@ -78,7 +89,7 @@ public class CenterHtmlMenuInstance : BaseMenuInstance
     /// </summary>
     public override void Display()
     {
-        if (Menu is not CenterHtmlMenu centerHtmlMenu)
+        if (IsDisposed || Player == null || !Player.IsValid || Menu is not CenterHtmlMenu centerHtmlMenu)
             return;
 
         StringBuilder builder = new();
@@ -102,7 +113,21 @@ public class CenterHtmlMenuInstance : BaseMenuInstance
         }
 
         AddPageOptions(centerHtmlMenu, builder);
-        Player.PrintToCenterHtml(builder.ToString());
+        _displayString = builder.ToString();
+        if (!Player.IsBot)
+            Player.PrintToCenterHtml(_displayString);
+    }
+
+    public void OnTick()
+    {
+        if (IsDisposed || Player == null || !Player.IsValid)
+        {
+            Close(false);
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(_displayString) && !Player.IsBot)
+            Player.PrintToCenterHtml(_displayString);
     }
 
     /// <summary>
@@ -110,10 +135,14 @@ public class CenterHtmlMenuInstance : BaseMenuInstance
     /// </summary>
     public override void Close(bool exitSound)
     {
-        base.Close(exitSound);
-        Menu.Plugin.RemoveListener<OnTick>(Display);
+        if (IsDisposed)
+            return;
 
-        if (Player.IsValid)
+        _displayString = string.Empty;
+        base.Close(exitSound);
+        Menu.Plugin.RemoveListener<OnTick>(OnTick);
+
+        if (Player != null && Player.IsValid && !Player.IsBot)
             Player.PrintToCenterHtml(" ");
     }
 

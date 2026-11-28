@@ -13,7 +13,6 @@ using WarcraftPlugin.Core.Effects;
 using CounterStrikeSharp.API.Modules.Timers;
 using WarcraftPlugin.Summons;
 using WarcraftPlugin.Events.ExtendedEvents;
-using CounterStrikeSharp.API.Modules.Entities;
 
 namespace WarcraftPlugin.Classes
 {
@@ -21,6 +20,11 @@ namespace WarcraftPlugin.Classes
     {
         public override string DisplayName => "Necromancer";
         public override Color DefaultColor => Color.Black;
+
+        public override List<string> PreloadResources =>
+        [
+            "models/chicken/chicken.vmdl"
+        ];
 
         private readonly List<IWarcraftAbility> _abilities =
         [
@@ -33,13 +37,16 @@ namespace WarcraftPlugin.Classes
         public override List<IWarcraftAbility> Abilities => _abilities;
 
         private readonly List<Zombie> _zombies = new();
+        private static readonly HashSet<Necromancer> _activeInstances = new();
         private const int _maxZombies = 10;
-        private bool _hasCheatedDeath = true;
+        private bool _hasCheatedDeath = false;
         private Timer _zombieUpdateTimer;
+        private Timer _cheatDeathTimer;
         private const string PoisonGrenadeName = "Poison cloud";
 
         public override void Register()
         {
+            _activeInstances.Add(this);
             RegisterHooks()
                 .Hook<EventPlayerSpawn>(PlayerSpawn)
                 .Hook<EventRoundEnd>(RoundEnd)
@@ -55,22 +62,66 @@ namespace WarcraftPlugin.Classes
                 .Bind(3, Ultimate);
         }
 
+        internal static void CleanupAllZombies()
+        {
+            foreach (var instance in _activeInstances.ToArray())
+            {
+                instance.CancelCheatDeathTimer();
+                instance.KillZombies();
+            }
+            _activeInstances.Clear();
+        }
+
         public override void OnPlayerSpawned()
         {
-            ResetPoisonSmokes();
+            ResetPlayerPoisonSmokes();
             if (WarcraftPlayer.GetAbilityLevel(1) > 0)
             {
-                var decoy = Player.GiveWeapon<CDecoyGrenade>("weapon_smokegrenade");
-                if (decoy == null) return;
-                decoy.AttributeManager.Item.CustomName = PoisonGrenadeName;
+                Server.NextFrame(() =>
+                {
+                    if (Player.GetWarcraftPlayer()?.GetClass() != this) return;
+                    if (Player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist)) return;
+                    if (!TryGetAlivePawn(out var spawnPawn)) return;
+
+                    var myWeapons = spawnPawn.WeaponServices?.MyWeapons;
+                    if (myWeapons != null)
+                    {
+                        foreach (var handle in myWeapons)
+                        {
+                            if (handle?.Value is { IsValid: true, DesignerName: "weapon_smokegrenade" })
+                                return;
+                        }
+                    }
+
+                    var smoke = Player.GiveWeapon<CBasePlayerWeapon>("weapon_smokegrenade");
+                    if (smoke?.AttributeManager?.Item != null)
+                    {
+                        smoke.AttributeManager.Item.CustomName = PoisonGrenadeName;
+                    }
+                });
             }
+        }
+
+        public override void OnPlayerDisconnected()
+        {
+            _activeInstances.Remove(this);
+            CancelCheatDeathTimer();
+            KillZombies();
         }
 
         public override void PlayerChangingToAnotherRace()
         {
+            _activeInstances.Remove(this);
+            CancelCheatDeathTimer();
             KillZombies();
-            ResetPoisonSmokes();
+            ResetPlayerPoisonSmokes();
             base.PlayerChangingToAnotherRace();
+        }
+
+        private void CancelCheatDeathTimer()
+        {
+            _cheatDeathTimer?.Kill();
+            _cheatDeathTimer = null;
         }
 
         private void PlayerSpawn(EventPlayerSpawn spawn) => OnPlayerSpawned();
@@ -78,41 +129,50 @@ namespace WarcraftPlugin.Classes
         private void PlayerDeath(EventPlayerDeath death)
         {
             KillZombies();
-            ResetPoisonSmokes();
-            if (WarcraftPlayer.GetAbilityLevel(2) == 0) return;
+            ResetPlayerPoisonSmokes();
+            var splinterLevel = WarcraftPlayer.GetAbilityLevel(2);
+            if (splinterLevel <= 0 || Player == null || !Player.IsValid) return;
 
-            var pawn = Player?.PlayerPawn?.Value;
-            if (pawn != null && !_hasCheatedDeath && pawn.Health <= 0)
+            var pawn = Player.PlayerPawn?.Value;
+            if (pawn != null && pawn.IsValid && !_hasCheatedDeath && pawn.Health <= 0)
             {
-                if (Warcraft.RollAbilityCheck(WarcraftPlayer.GetAbilityLevel(2), 80))
+                if (Warcraft.RollAbilityCheck(splinterLevel, 80))
                 {
                     _hasCheatedDeath = true;
-                    WarcraftPlugin.Instance.AddTimer(2f, () =>
+                    CancelCheatDeathTimer();
+                    _cheatDeathTimer = WarcraftPlugin.Instance.AddTimer(2f, () =>
                     {
-                        if (Player == null || !Player.IsValid) return;
+                        _cheatDeathTimer = null;
+                        if (Player == null || !Player.IsValid || Player.IsAlive()) return;
+                        if (Player.GetWarcraftPlayer()?.GetClass() != this) return;
+                        if (Player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist)) return;
+
                         Player.PrintToChat(" " + Localizer["necromancer.cheatdeath"]);
                         Player.Respawn();
 
                         Server.NextFrame(() =>
                         {
-                            if (Player.IsAlive())
+                            if (Player?.IsValid == true && Player.IsAlive() && Player.GetWarcraftPlayer()?.GetClass() == this)
                             {
                                 Player.SetHp(1);
-                                var respawnPawn = Player.PlayerPawn.Value;
-                                if (respawnPawn != null)
+                                var respawnPawn = Player.PlayerPawn?.Value;
+                                if (respawnPawn != null && respawnPawn.IsValid)
                                 {
                                     Warcraft.SpawnParticle(respawnPawn.AbsOrigin, "particles/explosions_fx/explosion_smokegrenade_init.vpcf", 2);
                                 }
                                 Player.EmitSound("Player.BecomeGhost", volume: 0.5f);
                             }
                         });
-                    });
+                    }, TimerFlags.STOP_ON_MAPCHANGE);
                 }
             }
         }
 
         private void SmokegrenadeDetonate(EventSmokegrenadeDetonate detonate)
         {
+            if (detonate.Userid == null || Player == null || !Player.IsValid || detonate.Userid.Handle != Player.Handle)
+                return;
+
             if (WarcraftPlayer.GetAbilityLevel(1) > 0)
             {
                 new PoisonCloudEffect(Player, 13, new Vector(detonate.X, detonate.Y, detonate.Z)).Start();
@@ -121,60 +181,81 @@ namespace WarcraftPlugin.Classes
 
         private void GrenadeThrown(EventGrenadeThrown thrown)
         {
-            if (WarcraftPlayer.GetAbilityLevel(1) > 0 && thrown.Weapon == "smokegrenade")
+            var poisonLevel = WarcraftPlayer.GetAbilityLevel(1);
+            if (poisonLevel > 0 && thrown.Weapon == "smokegrenade")
             {
+                var ownerPawn = Player?.PlayerPawn;
+                if (ownerPawn == null || !ownerPawn.IsValid)
+                    return;
+
                 var smokeGrenade = Utilities.FindAllEntitiesByDesignerName<CSmokeGrenadeProjectile>("smokegrenade_projectile")
-                    .Where(x => x.Thrower.Index == Player.PlayerPawn.Index)
-                    .OrderByDescending(x => x.CreateTime).FirstOrDefault();
+                    .Where(x => x != null && x.IsValid && x.Thrower != null && x.Thrower.Index == ownerPawn.Index)
+                    .OrderByDescending(x => x.CreateTime)
+                    .FirstOrDefault();
 
                 if (smokeGrenade == null) return;
 
-                var smokeColor = Color.FromArgb(100 - (int)((float)WarcraftPlayer.GetAbilityLevel(1) * (100 / 5)), 255, 0); //slight red shift
+                var red = Math.Clamp(100 - (int)((float)poisonLevel * (100f / 5f)), 0, 255);
+                var smokeColor = Color.FromArgb(red, 255, 0); //slight red shift
                 smokeGrenade.SmokeColor.X = smokeColor.R;
                 smokeGrenade.SmokeColor.Y = smokeColor.G;
                 smokeGrenade.SmokeColor.Z = smokeColor.B;
+                Warcraft.SafeSetStateChanged(smokeGrenade, "CSmokeGrenadeProjectile", "m_vSmokeColor");
             }
         }
 
         private void PlayerHurtOther(EventPlayerHurtOther hurt)
         {
+            if (Warcraft.SuppressesWeaponOnHitProcs) return;
+            var drainLevel = WarcraftPlayer.GetAbilityLevel(0);
+            if (drainLevel <= 0 || hurt.DmgHealth <= 0) return;
+
             var attacker = hurt.Attacker;
             var victim = hurt.Userid;
-            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive()) return;
+            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive() || victim.AllyOf(Player) || victim.Handle == Player.Handle) return;
 
             var attackerPawn = attacker.PlayerPawn?.Value;
-            if (attackerPawn != null && attackerPawn.Health < attackerPawn.MaxHealth)
+            if (attackerPawn != null && attackerPawn.IsValid && attackerPawn.Health < attackerPawn.MaxHealth)
             {
-                var victimPawn = victim.PlayerPawn.Value;
-                if (victimPawn != null)
+                var healthDrained = (int)(hurt.DmgHealth * ((float)drainLevel / WarcraftPlugin.MaxSkillLevel * 0.3f));
+                if (healthDrained <= 0)
+                    return;
+
+                var healAmount = Player.Heal(healthDrained, GetAbility(0).DisplayName);
+                if (healAmount <= 0)
+                    return;
+
+                var victimPawn = victim.PlayerPawn?.Value;
+                if (victimPawn != null && victimPawn.IsValid)
                 {
                     Warcraft.SpawnParticle(victimPawn.AbsOrigin.Clone().Add(z: 30), "particles/critters/chicken/chicken_impact_burst_zombie.vpcf");
                 }
-                var healthDrained = hurt.DmgHealth * ((float)WarcraftPlayer.GetAbilityLevel(0) / WarcraftPlugin.MaxSkillLevel * 0.3f);
-                var healAmount = Player.Heal((int)healthDrained, GetAbility(0).DisplayName);
                 victim.PrintToChat($" {Localizer["necromancer.lifedrain", Player.GetRealPlayerName(), healAmount]}");
             }
         }
 
         private void RoundStart(EventRoundStart start)
         {
+            CancelCheatDeathTimer();
             KillZombies();
             _hasCheatedDeath = false;
         }
 
         private void RoundEnd(EventRoundEnd end)
         {
+            CancelCheatDeathTimer();
             KillZombies();
-            ResetPoisonSmokes();
+            ResetPlayerPoisonSmokes();
         }
 
         private void KillZombies()
         {
             _zombieUpdateTimer?.Kill();
+            _zombieUpdateTimer = null;
 
-            foreach (var zombie in _zombies)
+            for (int i = _zombies.Count - 1; i >= 0; i--)
             {
-                zombie.Kill();
+                _zombies[i]?.Kill();
             }
 
             _zombies.Clear();
@@ -206,53 +287,67 @@ namespace WarcraftPlugin.Classes
             _zombieUpdateTimer = WarcraftPlugin.Instance.AddTimer(0.1f, () =>
             {
                 var hasValidZombies = false;
-                var zombieCount = _zombies.Count;
-                var zombieIndex = 0;
-                foreach (var zombie in _zombies)
+                var zombieCount = Math.Max(1, _zombies.Count);
+                for (int i = _zombies.Count - 1; i >= 0; i--)
                 {
-                    if (zombie.IsValid)
+                    if (i >= _zombies.Count)
+                        continue;
+
+                    var zombie = _zombies[i];
+                    if (zombie != null && zombie.IsValid)
                     {
-                        zombieIndex++;
-                        zombie.FavouritePosition = (zombieIndex * 100) / zombieCount;
+                        zombie.FavouritePosition = ((i + 1) * 100) / zombieCount;
                         zombie.Update();
-                        hasValidZombies = true;
+                        if (zombie.IsValid)
+                            hasValidZombies = true;
                     }
                 }
 
                 if (!hasValidZombies)
                 {
                     _zombieUpdateTimer?.Kill();
+                    _zombieUpdateTimer = null;
                     _zombies.Clear();
                 }
-            }, TimerFlags.REPEAT);
+            }, TimerFlags.REPEAT | TimerFlags.STOP_ON_MAPCHANGE);
         }
 
         private void SpottedPlayer(EventSpottedEnemy enemy)
         {
-            foreach (var zombie in _zombies)
+            if (Player == null || !Player.IsValid || enemy.UserId == null || !enemy.UserId.IsAlive() || enemy.UserId.AllyOf(Player) || enemy.UserId.Handle == Player.Handle)
+                return;
+
+            for (int i = _zombies.Count - 1; i >= 0; i--)
             {
-                if (zombie.IsValid)
+                var zombie = _zombies[i];
+                if (zombie != null && zombie.IsValid)
                     zombie.SetEnemy(enemy.UserId);
             }
         }
 
         private void ItemEquip(EventItemEquip equip)
         {
-            if (equip.Userid?.Handle != Player.Handle) return;
+            if (Player == null || !Player.IsValid || equip.Userid?.Handle != Player.Handle) return;
             if (WarcraftPlayer.GetAbilityLevel(1) <= 0) return;
 
-            var activeWeapon = Player?.PlayerPawn?.Value?.WeaponServices?.ActiveWeapon?.Value;
-            if (activeWeapon?.DesignerName == "weapon_smokegrenade")
+            var activeWeapon = Player.PlayerPawn?.Value?.WeaponServices?.ActiveWeapon?.Value;
+            if (activeWeapon?.DesignerName == "weapon_smokegrenade" && activeWeapon.AttributeManager?.Item != null)
             {
                 activeWeapon.AttributeManager.Item.CustomName = PoisonGrenadeName;
             }
         }
 
-        private static void ResetPoisonSmokes()
+        private void ResetPlayerPoisonSmokes()
         {
-            foreach (var weapon in Utilities.FindAllEntitiesByDesignerName<CBasePlayerWeapon>("weapon_smokegrenade"))
+            if (Player == null || !Player.IsValid) return;
+            var myWeapons = Player.PlayerPawn?.Value?.WeaponServices?.MyWeapons;
+            if (myWeapons == null)
+                return;
+
+            foreach (var handle in myWeapons)
             {
-                if (weapon?.AttributeManager?.Item?.CustomName == PoisonGrenadeName)
+                var weapon = handle?.Value;
+                if (weapon != null && weapon.IsValid && weapon.AttributeManager?.Item?.CustomName == PoisonGrenadeName)
                 {
                     weapon.AttributeManager.Item.CustomName = string.Empty;
                 }
@@ -266,29 +361,35 @@ namespace WarcraftPlugin.Classes
             private Box3d _hurtBox;
             private readonly Vector _cloudPos;
             private readonly int _damagePerTick;
+            private readonly int _ownerTeam;
 
             public PoisonCloudEffect(CCSPlayerController owner, float duration, Vector cloudPos)
-                : base(owner, duration, destroyOnDeath: false)
+                : base(owner, duration, destroyOnDeath: false, destroyOnSpawn: false)
             {
                 _cloudPos = cloudPos;
                 _damagePerTick = Math.Max(0, owner.GetWarcraftPlayer()?.GetAbilityLevel(1) * 2 ?? 0);
+                _ownerTeam = owner?.PlayerPawn?.Value?.TeamNum ?? (int)(owner?.Team ?? CsTeam.None);
             }
 
             public override void OnStart()
             {
                 var hurtBoxPoint = _cloudPos.With(z: _cloudPos.Z + _cloudHeight / 2);
                 _hurtBox = Warcraft.CreateBoxAroundPoint(hurtBoxPoint, _cloudWidth, _cloudWidth, _cloudHeight);
-                //_hurtBox.Show(duration: Duration); //Debug
             }
 
             public override void OnTick()
             {
+                if (_damagePerTick <= 0 || Owner?.IsValid != true)
+                    return;
+
                 foreach (var player in PlayerCache.GetPlayers())
                 {
-                    if (!player.IsAlive() || player.AllyOf(Owner)) continue;
+                    if (player == null || !player.IsAlive()) continue;
                     var pawn = player.PlayerPawn?.Value;
-                    if (pawn == null || !_hurtBox.Contains(pawn.AbsOrigin.Clone().Add(z: 20))) continue;
-                    player.TakeDamage(_damagePerTick, Owner, KillFeedIcon.prop_exploding_barrel);
+                    if (pawn == null || !pawn.IsValid || pawn.TeamNum == _ownerTeam || pawn.AbsOrigin == null) continue;
+                    var origin = pawn.AbsOrigin;
+                    if (!_hurtBox.Contains(new Vector3d(origin.X, origin.Y, origin.Z + 20))) continue;
+                    player.TakeDamage(_damagePerTick, Owner, KillFeedIcon.prop_exploding_barrel, damageKind: DamageKind.DamageOverTime);
                 }
             }
 

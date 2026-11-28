@@ -25,24 +25,10 @@ internal class DaggerOfVenom : ShopItem
 
     internal override void OnPlayerHurtOther(EventPlayerHurtOther @event)
     {
+        if (@event.DmgHealth <= 0 || !Shadowblade.IsWeaponEligible(@event.Weapon)) return;
         if (@event.Attacker == null || !@event.Attacker.IsAlive()) return;
         if (@event.Userid == null || !@event.Userid.IsAlive()) return;
 
-        var effectManager = WarcraftPlugin.Instance.EffectManager;
-        var activeEffects = effectManager.GetEffectsByType<VenomStrikeEffect>()
-            .Where(x => x.Matches(@event.Attacker, @event.Userid, VenomSourceKey))
-            .ToList();
-
-        if (activeEffects.Count > 0)
-        {
-            foreach (var effect in activeEffects)
-            {
-                effect.Refresh(PoisonDuration, PoisonDamage);
-            }
-        }
-        else
-        {
-            new VenomStrikeEffect(@event.Attacker, @event.Userid, PoisonDuration, PoisonDamage, VenomSourceKey).Start();
-        }
+        VenomStrikeEffect.ApplyOrRefresh(@event.Attacker, @event.Userid, PoisonDuration, PoisonDamage, VenomSourceKey);
     }
 }

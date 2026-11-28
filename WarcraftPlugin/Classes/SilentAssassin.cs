@@ -20,7 +20,7 @@ namespace WarcraftPlugin.Classes
         public override string DisplayName => "Silent Assassin";
         public override Color DefaultColor => Color.Gray;
 
-        public override List<string> WeaponWhitelist => ["knife", "c4", "defuse"];
+        public override List<string> WeaponWhitelist => ["knife", "bayonet", "c4", "defuse"];
 
         private readonly List<IWarcraftAbility> _abilities =
         [
@@ -32,10 +32,19 @@ namespace WarcraftPlugin.Classes
 
         public override List<IWarcraftAbility> Abilities => _abilities;
 
-        private readonly float _scaleMultiplier = 0.05f;
+        private const float ScaleStep = 0.05f;
         private readonly float _speedMultiplier = 0.07f;
         private readonly float _gravityMultiplier = 0.06f;
         private readonly int _knifeBonusMultiplier = 10;
+
+        internal static float GetShrinkScale(int shrinkLevel)
+        {
+            if (shrinkLevel <= 0)
+                return 1f;
+
+            var clamped = Math.Clamp(shrinkLevel, 1, WarcraftPlugin.MaxSkillLevel);
+            return 1f - (0.10f + ScaleStep * clamped);
+        }
 
         public override void Register()
         {
@@ -49,18 +58,18 @@ namespace WarcraftPlugin.Classes
 
         public override void OnPlayerSpawned()
         {
-            Server.NextFrame(() =>
+            RunWhenPawnReady(() =>
             {
-                if (Player == null || !Player.IsAlive()) return;
+                if (Player == null || !Player.IsValid || !Player.IsAlive()) return;
+                if (Player.GetWarcraftPlayer()?.GetClass() != this) return;
                 var pawn = Player.PlayerPawn?.Value;
-                if (pawn == null) return;
+                if (pawn == null || !pawn.IsValid) return;
 
                 // apply scale
                 int shrinkLevel = WarcraftPlayer.GetAbilityLevel(0);
                 if (shrinkLevel > 0)
                 {
-                    var scale = 1 - (_scaleMultiplier * shrinkLevel);
-                    pawn.SetScale(scale);
+                    pawn.SetScale(GetShrinkScale(shrinkLevel));
                 }
 
                 // apply speed and gravity
@@ -81,13 +90,17 @@ namespace WarcraftPlugin.Classes
             var attacker = @event.Attacker;
             var victim = @event.Userid;
             if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive() || victim.AllyOf(Player)) return;
-            if (@event.Weapon != "knife") return;
+            if (Warcraft.SuppressesWeaponOnHitProcs || @event.DmgHealth <= 0) return;
+
+            var weapon = WeaponTypes.NormalizeName(@event.Weapon);
+            if (!weapon.StartsWith("knife", StringComparison.OrdinalIgnoreCase) && !weapon.Equals("bayonet", StringComparison.OrdinalIgnoreCase))
+                return;
 
             int level = WarcraftPlayer.GetAbilityLevel(2);
             if (level <= 0) return;
             if (Warcraft.RollChance(40))
             {
-                int bonus = RandomProvider.Next(1, level * _knifeBonusMultiplier);
+                int bonus = RandomProvider.Next(1, level * _knifeBonusMultiplier + 1);
                 @event.AddBonusDamage(bonus, abilityName: GetAbility(2).DisplayName);
             }
         }
@@ -108,8 +121,6 @@ namespace WarcraftPlugin.Classes
                 onStart: () =>
                 {
                     if (!Player.IsAlive()) return;
-                    var pawn = Player.PlayerPawn?.Value;
-                    if (pawn == null) return;
 
                     Player.PrintToCenter(Localizer["rogue.invsible"]);
                     WarcraftInvisibilityManager.Add(Player, token, 1f);
@@ -119,7 +130,6 @@ namespace WarcraftPlugin.Classes
                 {
                     WarcraftInvisibilityManager.Remove(Player, token);
                     if (!Player.IsAlive()) return;
-                    Player.GetWarcraftPlayer().GetClass().SetDefaultAppearance();
                     Player.PrintToCenter(Localizer["rogue.visible"]);
                 });
         }

@@ -10,12 +10,12 @@ namespace WarcraftPlugin.Core
 {
     internal static class AbilityBenefitAnnouncer
     {
-        private static readonly Regex TieredValuePattern = new(@"(?<values>-?\d+(?:\.\d+)?(?:/-?\d+(?:\.\d+)?)+)(?<suffix>%?)", RegexOptions.Compiled);
+        private static readonly Regex TieredValuePattern = new(@"(?<values>-?\d+(?:[.,]\d+)?(?:/-?\d+(?:[.,]\d+)?){2,})(?<suffix>%?)", RegexOptions.Compiled);
 
         internal static void SendRoundSummary(CCSPlayerController player, WarcraftPlayer warcraftPlayer)
         {
             var warcraftClass = warcraftPlayer?.GetClass();
-            if (player == null || warcraftClass == null) return;
+            if (player == null || !player.IsValid || player.IsBot || warcraftClass == null) return;
 
             var lines = BuildAbilityLines(warcraftPlayer, warcraftClass);
             if (lines.Count == 0) return;
@@ -48,7 +48,7 @@ namespace WarcraftPlugin.Core
             return lines;
         }
 
-        private static string FormatDescription(string description, int level)
+        internal static string FormatDescription(string description, int level)
         {
             if (string.IsNullOrWhiteSpace(description)) return description;
 

@@ -16,6 +16,7 @@ using WarcraftPlugin.Core.Effects;
 using WarcraftPlugin.Diagnostics;
 using WarcraftPlugin.Events.ExtendedEvents;
 using WarcraftPlugin.Helpers;
+using WarcraftPlugin.Items;
 using WarcraftPlugin.Menu.WarcraftMenu;
 using WarcraftPlugin.Models;
 using static CounterStrikeSharp.API.Core.BasePlugin;
@@ -24,6 +25,29 @@ namespace WarcraftPlugin.Events
 {
     internal class EventSystem
     {
+        private static class EventUserIdAccessor<T> where T : GameEvent
+        {
+            internal static readonly bool HasUserIdProperty;
+            internal static readonly Func<T, CCSPlayerController> Get;
+
+            static EventUserIdAccessor()
+            {
+                var prop = typeof(T).GetProperty("Userid", BindingFlags.Public | BindingFlags.Instance);
+                if (prop?.GetMethod != null && typeof(CCSPlayerController).IsAssignableFrom(prop.PropertyType))
+                {
+                    HasUserIdProperty = true;
+                    Get = (Func<T, CCSPlayerController>)Delegate.CreateDelegate(typeof(Func<T, CCSPlayerController>), prop.GetMethod);
+                }
+            }
+        }
+
+        [ThreadStatic]
+        private static int _lastVictimHealthBeforeDamage;
+        [ThreadStatic]
+        private static int _hurtDispatchDepth;
+        internal static int LastVictimHealthBeforeDamage => _lastVictimHealthBeforeDamage;
+        internal static void ResetLastVictimHealthBeforeDamage() => _lastVictimHealthBeforeDamage = -1;
+
         private readonly WarcraftPlugin _plugin;
         private readonly Config _config;
         private readonly List<GameAction> _gameActions = [];
@@ -32,6 +56,7 @@ namespace WarcraftPlugin.Events
         private Timer? _playerSpottedTimer;
         private bool _hasRadarSpotListeners;
         private bool _weaponAcquireHooked;
+        private bool _takeDamagePreRegistered;
         private bool _disposed;
 
         internal EventSystem(WarcraftPlugin plugin, Config config)
@@ -51,6 +76,12 @@ namespace WarcraftPlugin.Events
             RegisterEventHandler<EventPlayerDisconnect>(PlayerDisconnectHandler, HookMode.Pre);
             RegisterEventHandler<EventBombPlanted>(BombPlantedHandler, HookMode.Post);
             RegisterEventHandler<EventBombDefused>(BombDefusedHandler, HookMode.Post);
+            RegisterEventHandler<EventItemEquip>(ItemEquipLoadoutHandler, HookMode.Post);
+            RegisterEventHandler<EventItemPickup>(ItemPickupLoadoutHandler, HookMode.Post);
+
+            // Pre-mitigation damage listener for evasion, weapon damage reduction, and lethal cheat-death
+            _plugin.RegisterListener<Listeners.OnPlayerTakeDamagePre>(OnPlayerTakeDamagePre);
+            _takeDamagePreRegistered = true;
 
             //Virtual functions
             VirtualFunctions.CCSPlayer_ItemServices_CanAcquireFunc.Hook(OnWeaponCanAcquire, HookMode.Pre);
@@ -61,6 +92,100 @@ namespace WarcraftPlugin.Events
 
             //Register event handlers dynamically from classes
             RegisterDynamicEventHandlers();
+        }
+
+        internal void OnMapChange()
+        {
+            _hurtOtherDeduper.Reset();
+            _radarPlayerLookup.Clear();
+        }
+
+        private HookResult ItemEquipLoadoutHandler(EventItemEquip @event, GameEventInfo info)
+        {
+            if (@event.Userid != null && @event.Userid.IsValid)
+                WeaponInsuranceService.RecordEquippedWeapons(@event.Userid);
+            HandleDynamicPostEvent(@event, info);
+            return HookResult.Continue;
+        }
+
+        private HookResult ItemPickupLoadoutHandler(EventItemPickup @event, GameEventInfo info)
+        {
+            if (@event.Userid != null && @event.Userid.IsValid)
+                WeaponInsuranceService.RecordEquippedWeapons(@event.Userid);
+            HandleDynamicPostEvent(@event, info);
+            return HookResult.Continue;
+        }
+
+        private HookResult OnPlayerTakeDamagePre(CCSPlayerPawn victimPawn, CTakeDamageInfo info)
+        {
+            if (victimPawn == null || !victimPawn.IsValid || info == null || info.Damage <= 0f)
+                return HookResult.Continue;
+
+            var victim = victimPawn.Controller?.Value?.As<CCSPlayerController>();
+            if (victim == null || !victim.IsValid || !victim.PawnIsAlive || victimPawn.Health <= 0)
+                return HookResult.Continue;
+
+            _lastVictimHealthBeforeDamage = victimPawn.Health;
+            WeaponInsuranceService.RecordEquippedWeapons(victim);
+
+            CCSPlayerController attacker = null;
+            var attackerEntity = info.Attacker?.Value;
+            if (attackerEntity != null && attackerEntity.IsValid)
+            {
+                var designerName = attackerEntity.DesignerName ?? string.Empty;
+                if (designerName == "player" || designerName.Contains("player_pawn", StringComparison.Ordinal))
+                {
+                    attacker = attackerEntity.As<CCSPlayerPawn>()?.Controller?.Value?.As<CCSPlayerController>();
+                }
+                else if (designerName == "cs_player_controller")
+                {
+                    attacker = attackerEntity.As<CCSPlayerController>();
+                }
+            }
+
+            if (attacker != null && !attacker.IsValid)
+                attacker = null;
+
+            var inflictorName = info.Inflictor?.Value is { IsValid: true } inf
+                ? (inf.DesignerName ?? string.Empty)
+                : string.Empty;
+
+            bool isWorldOrBomb = attacker == null || inflictorName is "planted_c4" or "trigger_hurt";
+            bool isEnemyAttacker = attacker != null && attacker.Handle != victim.Handle && !attacker.AllyOf(victim);
+            bool isWeaponHit = isEnemyAttacker &&
+                               Warcraft.ActiveScriptedDamageKind == null &&
+                               inflictorName is not ("hegrenade_projectile" or "inferno" or "molotov_projectile" or "smokegrenade_projectile" or "decoy_projectile" or "flashbang_projectile" or "planted_c4");
+
+            var context = new PreDamageContext(
+                Victim: victim,
+                VictimPawn: victimPawn,
+                Attacker: attacker,
+                Info: info,
+                IsEnemyAttacker: isEnemyAttacker,
+                IsWeaponHit: isWeaponHit,
+                IsWorldOrBomb: isWorldOrBomb);
+
+            // 1. Class pre-damage hooks (Shadowblade Evasion, Rogue Smokebomb invulnerability/cheat-death)
+            var victimClass = victim.GetWarcraftPlayer()?.GetClass();
+            if (victimClass != null)
+            {
+                var classResult = victimClass.OnTakeDamagePre(victimPawn, info);
+                if (classResult >= HookResult.Handled)
+                {
+                    Warcraft.MarkScriptedDamageBlocked();
+                    return classResult;
+                }
+            }
+
+            // 2. Item pre-damage hooks (TalismanOfEvasion -> DeathboundBulwark)
+            var itemResult = ItemManager.OnPlayerTakeDamagePre(in context);
+            if (itemResult >= HookResult.Handled)
+            {
+                Warcraft.MarkScriptedDamageBlocked();
+                return itemResult;
+            }
+
+            return HookResult.Continue;
         }
 
         private void RegisterEventHandler<T>(GameEventHandler<T> handler, HookMode hookMode = HookMode.Post) where T : GameEvent
@@ -120,18 +245,21 @@ namespace WarcraftPlugin.Events
         private static HookResult HandleDynamicEvent<T>(T @event, GameEventInfo info, HookMode hookMode) where T : GameEvent
         {
             using var measurement = WarcraftPlugin.Instance?.PerformanceDiagnostics?.Measure(PerformanceMetric.DynamicEvent) ?? default;
-            var userid = @event.GetType().GetProperty("Userid")?.GetValue(@event) as CCSPlayerController;
-            if (userid != null)
+            if (EventUserIdAccessor<T>.HasUserIdProperty)
             {
-                // Invoke player specific events directly on the affected player
-                userid.GetWarcraftPlayer()?.GetClass()?.InvokeEvent(@event, hookMode);
+                var userid = EventUserIdAccessor<T>.Get(@event);
+                if (userid != null && userid.IsValid)
+                {
+                    userid.GetWarcraftPlayer()?.GetClass()?.InvokeEvent(@event, hookMode);
+                }
             }
             else
             {
-                // Else Invoke global events on all players
+                // Invoke true global events (without Userid property) on all players
                 foreach (var player in PlayerCache.GetPlayers())
                 {
-                    player.GetWarcraftPlayer()?.GetClass()?.InvokeEvent(@event, hookMode);
+                    if (player != null && player.IsValid)
+                        player.GetWarcraftPlayer()?.GetClass()?.InvokeEvent(@event, hookMode);
                 }
             }
             return HookResult.Continue;
@@ -148,14 +276,20 @@ namespace WarcraftPlugin.Events
             if (client == null || !client.IsValid || !client.PawnIsAlive)
                 return HookResult.Continue;
 
-            var warcraftClass = client?.GetWarcraftPlayer()?.GetClass();
-            if (warcraftClass == null)
+            var warcraftClass = client.GetWarcraftPlayer()?.GetClass();
+            if (warcraftClass == null || warcraftClass.WeaponWhitelist.Count == 0)
                 return HookResult.Continue;
 
-            CCSWeaponBaseVData vdata = VirtualFunctions.GetCSWeaponDataFromKeyFunc.Invoke(-1, hook.GetParam<CEconItemView>(1).ItemDefinitionIndex.ToString());
+            var itemView = hook.GetParam<CEconItemView>(1);
+            if (itemView == null)
+                return HookResult.Continue;
+
+            CCSWeaponBaseVData vdata = VirtualFunctions.GetCSWeaponDataFromKeyFunc.Invoke(-1, itemView.ItemDefinitionIndex.ToString());
+            if (vdata == null || string.IsNullOrEmpty(vdata.Name))
+                return HookResult.Continue;
 
             // Weapon is restricted
-            if (warcraftClass.WeaponWhitelist.Count > 0 && !warcraftClass.WeaponWhitelist.Any(whitelistName => vdata.Name.Contains(whitelistName, StringComparison.OrdinalIgnoreCase)))
+            if (!warcraftClass.WeaponWhitelist.Any(whitelistName => vdata.Name.Contains(whitelistName, StringComparison.OrdinalIgnoreCase)))
             {
                 hook.SetReturn(AcquireResult.InvalidItem);
                 return HookResult.Stop;
@@ -174,7 +308,8 @@ namespace WarcraftPlugin.Events
 
             foreach (var player in players)
             {
-                _radarPlayerLookup[player.Index] = player;
+                if (player != null && player.IsValid)
+                    _radarPlayerLookup[player.Index] = player;
             }
 
             foreach (var spottedPlayer in players)
@@ -220,27 +355,25 @@ namespace WarcraftPlugin.Events
             using var measurement = _plugin.PerformanceDiagnostics?.Measure(PerformanceMetric.RoundEndEvent) ?? default;
             foreach (var p in PlayerCache.GetPlayers())
             {
+                if (p == null || !p.IsValid)
+                    continue;
+
                 WarcraftPlugin.Instance.EffectManager.DestroyEffects(p, EffectDestroyFlags.OnRoundEnd);
                 var wcPlayer = p.GetWarcraftPlayer();
                 wcPlayer?.MarkQueuedClassChangeReady();
                 wcPlayer?.GetClass()?.InvokeEvent(@event, HookMode.Pre);
             }
 
-            var winnerProp = @event.GetType().GetProperty("Winner");
-            if (winnerProp != null)
+            var teamWinner = (CsTeam)@event.Winner;
+            if (teamWinner is CsTeam.Terrorist or CsTeam.CounterTerrorist)
             {
-                var value = winnerProp.GetValue(@event);
-                CsTeam teamWinner;
-                if (value is CsTeam enumTeam)
-                    teamWinner = enumTeam;
-                else
-                    teamWinner = (CsTeam)Convert.ToInt32(value);
-
-                if (teamWinner is CsTeam.Terrorist or CsTeam.CounterTerrorist)
+                foreach (var player in PlayerCache.GetPlayers())
                 {
-                    foreach (var player in PlayerCache.GetPlayers().Where(p => p.Team == teamWinner && !p.ControllingBot))
+                    if (player == null || !player.IsValid || player.Team != teamWinner || player.ControllingBot)
+                        continue;
+
+                    if (_plugin.XpSystem.AddXp(player, _config.XpPerRoundWin))
                     {
-                        _plugin.XpSystem.AddXp(player, (int)_config.XpPerRoundWin);
                         player.PrintToChat(_plugin.Localizer["xp.roundwin", _config.XpPerRoundWin]);
                     }
                 }
@@ -253,14 +386,25 @@ namespace WarcraftPlugin.Events
         private HookResult RoundStart(EventRoundStart @event, GameEventInfo info)
         {
             using var measurement = _plugin.PerformanceDiagnostics?.Measure(PerformanceMetric.RoundStartEvent) ?? default;
-            foreach (var player in PlayerCache.GetPlayers().Where(x => !x.IsBot && !x.ControllingBot))
+            foreach (var player in PlayerCache.GetPlayers())
             {
+                if (player == null || !player.IsValid || player.ControllingBot)
+                    continue;
+
                 var warcraftPlayer = player.GetWarcraftPlayer();
                 var warcraftClass = warcraftPlayer?.GetClass();
 
                 if (warcraftClass != null)
                 {
-                    warcraftClass?.InvokeEvent(@event, HookMode.Pre);
+                    warcraftClass.InvokeEvent(@event, HookMode.Pre);
+
+                    Server.NextFrame(() =>
+                    {
+                        warcraftClass.ResetCooldowns();
+                    });
+
+                    if (player.IsBot)
+                        continue;
 
                     if (AbilityProgression.GetFreeSkillPoints(warcraftPlayer) > 0)
                     {
@@ -274,17 +418,12 @@ namespace WarcraftPlugin.Events
                         player.PrintToCenter(message);
                     }
 
-                    Server.NextFrame(() =>
-                    {
-                        warcraftClass.ResetCooldowns();
-                    });
-
                     warcraftPlayer.PrintItemsOwned();
 
                     if (!warcraftPlayer.IsMaxLevel)
                     {
                         player.PrintToChat($" {_plugin.Localizer["xp.roundinfo",
-                            warcraftPlayer?.GetClass()?.LocalizedDisplayName,
+                            warcraftClass.LocalizedDisplayName,
                             warcraftPlayer.currentLevel,
                             warcraftPlayer.currentXp,
                             warcraftPlayer.amountToLevel]}");
@@ -308,31 +447,47 @@ namespace WarcraftPlugin.Events
             using var measurement = _plugin.PerformanceDiagnostics?.Measure(PerformanceMetric.PlayerHurtEvent) ?? default;
             var victim = @event.Userid;
             var attacker = @event.Attacker;
-
-            var attackingClass = attacker?.GetWarcraftPlayer()?.GetClass();
-
-            if (attackingClass != null && attacker?.IsValid == true && victim?.IsValid == true)
+            _hurtDispatchDepth++;
+            try
             {
-                if (attackingClass.GetKillFeedTick() != Server.CurrentTime)
-                    attackingClass.ResetKillFeedIcon();
+                using var scriptedHurtScope = Warcraft.TryBeginScriptedHurtDispatch(
+                    attacker?.IsValid == true ? attacker.Handle : IntPtr.Zero,
+                    victim?.IsValid == true ? victim.Handle : IntPtr.Zero,
+                    Server.CurrentTime);
 
-                if (_hurtOtherDeduper.ShouldProcess(attacker.Handle, victim.Handle, @event.Weapon, Server.CurrentTime))
+                var attackingClass = attacker?.GetWarcraftPlayer()?.GetClass();
+
+                if (attackingClass != null && attacker?.IsValid == true && victim?.IsValid == true)
                 {
-                    var hurtOtherEvent = new EventPlayerHurtOther(@event.Handle);
-                    attackingClass.InvokeEvent(hurtOtherEvent, HookMode.Pre);
+                    if (attackingClass.GetKillFeedTick() != Server.CurrentTime)
+                        attackingClass.ResetKillFeedIcon();
 
-                    ItemManager.OnPlayerHurtOther(hurtOtherEvent);
-                    attackingClass.InvokeEvent(hurtOtherEvent);
+                    if (_hurtOtherDeduper.ShouldProcess(attacker.Handle, victim.Handle, @event.Weapon, Server.CurrentTime))
+                    {
+                        var hurtOtherEvent = new EventPlayerHurtOther(@event.Handle);
+                        attackingClass.InvokeEvent(hurtOtherEvent, HookMode.Pre);
+
+                        ItemManager.OnPlayerHurtOther(hurtOtherEvent);
+                        attackingClass.InvokeEvent(hurtOtherEvent);
+                    }
+                }
+
+                if (victim?.IsValid == true)
+                {
+                    victim.GetWarcraftPlayer()?.GetClass()?.InvokeEvent(@event, HookMode.Pre);
+                    ItemManager.OnPlayerHurt(@event);
+                }
+
+                return HookResult.Continue;
+            }
+            finally
+            {
+                _hurtDispatchDepth = Math.Max(0, _hurtDispatchDepth - 1);
+                if (_hurtDispatchDepth == 0)
+                {
+                    ResetLastVictimHealthBeforeDamage();
                 }
             }
-
-            if (victim?.IsValid == true)
-            {
-                victim.GetWarcraftPlayer()?.GetClass()?.InvokeEvent(@event, HookMode.Pre);
-                ItemManager.OnPlayerHurt(@event);
-            }
-
-            return HookResult.Continue;
         }
 
         private HookResult PlayerSpawnHandler(EventPlayerSpawn @event, GameEventInfo info)
@@ -364,12 +519,16 @@ namespace WarcraftPlugin.Events
 
                 RunWhenPawnReady(player, () =>
                 {
+                    if (!player.IsAlive() || player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist))
+                        return;
+
                     var refreshedPlayer = player.GetWarcraftPlayer();
                     var refreshedClass = refreshedPlayer?.GetClass();
 
                     refreshedClass?.SetDefaultAppearance();
                     refreshedPlayer?.ApplyItems();
                     WeaponInsuranceService.HandlePlayerSpawn(player);
+                    WeaponInsuranceService.RecordEquippedWeapons(player);
                 });
             }
 
@@ -385,7 +544,7 @@ namespace WarcraftPlugin.Events
 
             try
             {
-                await WarcraftPlugin.Instance.ChangeClass(player, desiredClass);
+                await WarcraftPlugin.Instance.ChangeClass(player, desiredClass, applyPreservedItems: false);
 
                 Server.NextFrame(() =>
                 {
@@ -405,12 +564,16 @@ namespace WarcraftPlugin.Events
 
                     RunWhenPawnReady(player, () =>
                     {
+                        if (!player.IsAlive() || player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist))
+                            return;
+
                         var readyPlayer = player.GetWarcraftPlayer();
                         var readyClass = readyPlayer?.GetClass();
 
                         readyClass?.SetDefaultAppearance();
                         readyPlayer?.ApplyItems();
                         WeaponInsuranceService.HandlePlayerSpawn(player);
+                        WeaponInsuranceService.RecordEquippedWeapons(player);
                     });
                 });
             }
@@ -432,7 +595,7 @@ namespace WarcraftPlugin.Events
 
             if (victim == null) return HookResult.Continue;
 
-            if (attacker != null && attacker.IsValid && victim.IsValid && attacker != victim && attacker.PlayerPawn.IsValid && attacker.PawnIsAlive && !attacker.ControllingBot)
+            if (attacker != null && attacker.IsValid && victim.IsValid && attacker != victim && !attacker.ControllingBot)
             {
                 var killerClass = attacker.GetWarcraftPlayer()?.GetClass();
                 var killEvent = new EventPlayerKilledOther(@event.Handle);
@@ -475,43 +638,38 @@ namespace WarcraftPlugin.Events
             var player = @event.Userid;
             if (player != null && player.IsValid)
             {
-                var mockDeathEvent = new EventPlayerDeath(0) { Userid = @event.Userid };
-                var warcraftClass = player.GetWarcraftPlayer()?.GetClass();
-                WarcraftPlugin.Instance.EffectManager.DestroyEffects(player, EffectDestroyFlags.OnDisconnect);
-                warcraftClass?.InvokeEvent(mockDeathEvent, HookMode.Pre);
+                _plugin.CleanupDisconnectedPlayer(player, player.Slot);
+            }
+            return HookResult.Continue;
+        }
 
-                if (!player.IsBot && PlayerProgressSnapshot.TryCreate(player, out var snapshot))
+        private HookResult BombPlantedHandler(EventBombPlanted @event, GameEventInfo info)
+        {
+            if (_config.XpPerBombPlant > 0)
+            {
+                var planter = @event.Userid;
+                if (planter != null && planter.IsValid && planter.Team == CsTeam.Terrorist)
                 {
-                    WarcraftPlugin.Instance.MarkPlayerProgressDirty(snapshot, "disconnect");
-                    WarcraftPlugin.Instance.QueueDirtyPlayerFlush(snapshot.SteamId, "disconnect");
+                    _plugin.XpSystem.AddXpWithMessage(planter, _config.XpPerBombPlant, "xp.bomb.plant");
                 }
             }
+
+            HandleDynamicPostEvent(@event, info);
             return HookResult.Continue;
         }
 
-        private HookResult BombPlantedHandler(EventBombPlanted @event, GameEventInfo _)
+        private HookResult BombDefusedHandler(EventBombDefused @event, GameEventInfo info)
         {
-            if (_config.XpPerBombPlant <= 0) return HookResult.Continue;
-            var planter = @event.Userid;
-
-            if (planter != null && planter.IsValid && planter.Team == CsTeam.Terrorist)
+            if (_config.XpPerBombDefuse > 0)
             {
-                _plugin.XpSystem.AddXpWithMessage(planter, _config.XpPerBombPlant, "xp.bomb.plant");
+                var defuser = @event.Userid;
+                if (defuser != null && defuser.IsValid && defuser.Team == CsTeam.CounterTerrorist)
+                {
+                    _plugin.XpSystem.AddXpWithMessage(defuser, _config.XpPerBombDefuse, "xp.bomb.defuse");
+                }
             }
 
-            return HookResult.Continue;
-        }
-
-        private HookResult BombDefusedHandler(EventBombDefused @event, GameEventInfo _)
-        {
-            if (_config.XpPerBombDefuse <= 0) return HookResult.Continue;
-            var defuser = @event.Userid;
-
-            if (defuser != null && defuser.IsValid && defuser.Team == CsTeam.CounterTerrorist)
-            {
-                _plugin.XpSystem.AddXpWithMessage(defuser, _config.XpPerBombDefuse, "xp.bomb.defuse");
-            }
-
+            HandleDynamicPostEvent(@event, info);
             return HookResult.Continue;
         }
 
@@ -546,6 +704,12 @@ namespace WarcraftPlugin.Events
 
             _playerSpottedTimer?.Kill();
             _playerSpottedTimer = null;
+
+            if (_takeDamagePreRegistered)
+            {
+                _plugin.RemoveListener<Listeners.OnPlayerTakeDamagePre>(OnPlayerTakeDamagePre);
+                _takeDamagePreRegistered = false;
+            }
 
             if (_weaponAcquireHooked)
             {

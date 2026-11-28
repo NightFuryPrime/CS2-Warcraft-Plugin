@@ -7,14 +7,14 @@ This page explains how to change CS2 Warcraft without breaking event routing, pl
 | Area | Responsibility |
 | --- | --- |
 | `WarcraftPlugin.cs` | Plugin lifecycle, config, commands, player load/save, class switching, timers, and top-level services. |
-| `Core` | Class registration, XP, shop registry, player cache, cooldowns, SQLite persistence, bot ultimates, and weapon insurance. |
-| `Events` | CounterStrikeSharp event bridge, Warcraft hurt/death wrappers, disconnect handling, and weapon-acquire hooks. |
+| `Core` | Class registration, XP, shop registry, player cache, cooldowns, derived state (`DerivedPlayerStateManager`), invisibility (`WarcraftInvisibilityManager`), SQLite persistence, bot ultimates, and weapon insurance. |
+| `Events` | CounterStrikeSharp event bridge, `OnPlayerTakeDamagePre` pre-damage hook, Warcraft hurt/death wrappers, disconnect handling, and weapon-acquire hooks. |
 | `Classes` | Built-in races and their abilities. |
 | `Items` | Shop items, item config overrides, persistent item hooks, and instant item behavior. |
 | `Models` | Runtime player and race models such as `WarcraftPlayer` and `WarcraftClass`. |
-| `Helpers` | Shared safety, math, weapon, geometry, damage, entity, and utility helpers. |
+| `Helpers` | Shared safety, math, weapon, geometry, damage, `DispatchSpawnWithModel`, and entity utilities. |
 | `Menu` | Warcraft menus for race selection, skills, shop, and command discovery. |
-| `Diagnostics` | Persistent logs, breadcrumbs, and focused debug helpers. |
+| `Diagnostics` | Persistent logs, background breadcrumbs, `PerformanceDiagnostics` p95 capture, and opt-in smoke harness (`WC_SMOKETEST`). |
 | `Compiler` | Runtime custom hero compilation and loading. |
 | `CS2MenuManager` | Vendored menu library source. Keep local namespace/config behavior when syncing upstream fixes. |
 
@@ -45,9 +45,10 @@ This page explains how to change CS2 Warcraft without breaking event routing, pl
 - Keep the item name and normalized config key stable for existing server configs.
 - Use `Apply()` for purchase/spawn application and event methods for gameplay behavior.
 - Persistent items go into `WarcraftPlayer.Items`; instant items should complete their effect immediately and not occupy an inventory slot.
+- Use `CanPurchase` for purchase preconditions (for example blocking Tomes at level `16` or duplicate Weapon Insurance while active).
 - Duplicate prevention belongs in item ownership rules, not in menu display text.
 - If an item charges money before it finishes applying, failures must refund the player.
-- Victim-side defensive items belong on victim hurt hooks. Attacker-side bonus damage, poison, slow, lifesteal, or money steal belongs on attacker hurt-other hooks.
+- Victim-side defensive items belong in `OnPlayerTakeDamagePre` (for evasion, mitigation, and lethal interception) or victim hurt hooks as appropriate. Attacker-side bonus damage, poison, slow, lifesteal, or money steal belongs on attacker hurt-other hooks.
 - If multiple poison, slow, burn, or aura sources can coexist, key or refresh by source instead of blocking unrelated effects.
 
 ## Adding or changing an effect
@@ -66,7 +67,8 @@ This page explains how to change CS2 Warcraft without breaking event routing, pl
 - Lethal hits still need victim defensive hooks so effects can prevent or modify death.
 - Do not keep references to short-lived game event objects for delayed callbacks. Capture stable identifiers or revalidate controllers and pawns later.
 - Delayed work using `NextFrame`, `NextWorldUpdate`, or timers must re-check entity validity before touching native handles.
-- Damage prevention should restore real pawn health and armor through the shared damage-cancellation pattern instead of only changing wrapper fields.
+- Pre-damage evasion, mitigation, and lethal interception belong in `OnPlayerTakeDamagePre` (`HookResult.Handled` to negate, or scaling `CTakeDamageInfo.Damage` to reduce).
+- Scripted damage must go through `Warcraft.TakeDamage`, which tracks `PendingScriptedHurt` to suppress nested `EventPlayerHurt` weapon-hit procs and avoid recursive loops.
 
 ## Player state and persistence rules
 
@@ -91,7 +93,7 @@ Before merging gameplay changes:
 
 - Add pure unit tests for reusable helpers, progression, persistence coordination, item ownership, filtering, and damage math.
 - Build Debug and Release.
-- Run the test project.
+- Run the xUnit v3 test project (`dotnet test --project WarcraftPlugin.Tests\WarcraftPlugin.Tests.csproj`).
 - Run format verification.
 - Check vulnerable and outdated packages.
-- Run live CS2 validation for engine behavior, particles, props, hooks, menus, and damage routing.
+- Run live CS2 validation (manual or via `Tools\Run-LiveServerSmokeTest.ps1` with `-p:EnableSmokeTestHarness=true` on an isolated server copy) for engine behavior, particles, props, hooks, menus, and damage routing.

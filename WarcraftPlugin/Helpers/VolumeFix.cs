@@ -1,32 +1,81 @@
 ﻿using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
 using System;
+using WarcraftPlugin.Diagnostics;
 
 namespace WarcraftPlugin.Helpers
 {
     internal class VolumeFix
     {
+        private static bool _hooked;
+
         internal static void Load()
         {
-            if (Environment.OSVersion.Platform == PlatformID.Unix)
+            if (_hooked)
+                return;
+
+            try
             {
-                Memory.CSoundOpGameSystem_SetSoundEventParam_Linux.Hook(OnSetSoundEventParam, HookMode.Pre);
+                if (Environment.OSVersion.Platform == PlatformID.Unix)
+                {
+                    var fn = Memory.CSoundOpGameSystem_SetSoundEventParam_Linux.Value;
+                    if (fn != null && fn.Handle != IntPtr.Zero)
+                    {
+                        fn.Hook(OnSetSoundEventParam, HookMode.Pre);
+                        _hooked = true;
+                    }
+                    else
+                    {
+                        PersistentLogger.Warn(nameof(VolumeFix), "Linux SetSoundEventParam signature did not resolve; skipping hook.", mirrorConsole: false);
+                    }
+                }
+                else
+                {
+                    var fn = Memory.CSoundOpGameSystem_SetSoundEventParam_Windows.Value;
+                    if (fn != null && fn.Handle != IntPtr.Zero)
+                    {
+                        fn.Hook(OnSetSoundEventParam, HookMode.Pre);
+                        _hooked = true;
+                    }
+                    else
+                    {
+                        PersistentLogger.Warn(nameof(VolumeFix), "Windows SetSoundEventParam signature did not resolve; skipping hook.", mirrorConsole: false);
+                    }
+                }
             }
-            else
+            catch (Exception ex)
             {
-                Memory.CSoundOpGameSystem_SetSoundEventParam_Windows.Hook(OnSetSoundEventParam, HookMode.Pre);
+                PersistentLogger.Warn(nameof(VolumeFix), $"Failed to hook SetSoundEventParam ({ex.Message}); continuing without volume fix.", mirrorConsole: false);
             }
         }
 
         internal static void Unload()
         {
-            if (Environment.OSVersion.Platform == PlatformID.Unix)
+            if (!_hooked)
+                return;
+
+            try
             {
-                Memory.CSoundOpGameSystem_SetSoundEventParam_Linux.Unhook(OnSetSoundEventParam, HookMode.Pre);
+                if (Environment.OSVersion.Platform == PlatformID.Unix)
+                {
+                    var fn = Memory.CSoundOpGameSystem_SetSoundEventParam_Linux.Value;
+                    if (fn != null && fn.Handle != IntPtr.Zero)
+                        fn.Unhook(OnSetSoundEventParam, HookMode.Pre);
+                }
+                else
+                {
+                    var fn = Memory.CSoundOpGameSystem_SetSoundEventParam_Windows.Value;
+                    if (fn != null && fn.Handle != IntPtr.Zero)
+                        fn.Unhook(OnSetSoundEventParam, HookMode.Pre);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                Memory.CSoundOpGameSystem_SetSoundEventParam_Windows.Unhook(OnSetSoundEventParam, HookMode.Pre);
+                PersistentLogger.Warn(nameof(VolumeFix), $"Failed to unhook SetSoundEventParam ({ex.Message}).", mirrorConsole: false);
+            }
+            finally
+            {
+                _hooked = false;
             }
         }
 

@@ -10,6 +10,8 @@ The shop mixes persistent inventory items with instant-use purchases.
 - Instant items do not use inventory slots.
 - The default carry limit for persistent items is `2`.
 - You cannot own duplicate persistent items.
+- `Tome of Experience` and `Tome of Gambling` are blocked once the current race is already at max level (`16`).
+- `Weapon Insurance` cannot be bought again while an insurance token is already active.
 - Persistent items are re-applied when the player spawns again while they are still in the live `WarcraftPlayer` inventory.
 
 ## Item catalog
@@ -18,44 +20,44 @@ The shop mixes persistent inventory items with instant-use purchases.
 | --- | ---: | --- | --- |
 | Boots of Speed | `$2500` | Persistent | Increase speed by `20%`. |
 | Sock of Feathers | `$1500` | Persistent | Decrease gravity by `50%`. |
-| Ring of Regeneration | `$3000` | Persistent | Regenerate `1 HP` each second. |
-| Mask of Death | `$4000` | Persistent | `50%` chance to heal `15%` of weapon damage dealt. |
+| Ring of Regeneration | `$3000` | Persistent | Regenerate `1 HP` each second (capped at `MaxHealth`). |
+| Mask of Death | `$4000` | Persistent | `50%` chance to heal `15%` of weapon damage dealt (capped at `MaxHealth`). |
 | Amulet of the Cat | `$4000` | Persistent | Silent footsteps. |
 | Dagger of Venom | `$2500` | Persistent | Poison enemies on hit. |
-| Money Siphon Scepter | `$3000` | Persistent | Steal `2%` of enemy money on hit. |
-| Orb of Frost | `$3500` | Persistent | `33%` chance to slow an enemy on hit. |
-| Talisman of Evasion | `$4000` | Persistent | `20%` chance to evade incoming damage. |
+| Money Siphon Scepter | `$3000` | Persistent | Steal `2%` of enemy money on hit (clamped to `mp_maxmoney`). |
+| Orb of Frost | `$3500` | Persistent | `33%` chance to apply a sustained `33%` slow (`0.67x`) on hit. |
+| Talisman of Evasion | `$4000` | Persistent | `20%` chance to evade incoming damage pre-hit. |
 | Amulet of Vitality | `$3500` | Persistent | Increase max HP by `50`. |
-| Gloves of Wrath | `$3000` | Persistent | Receive an HE grenade every `12s`. |
-| Gloves of Cloud | `$3000` | Persistent | Receive a smoke grenade every `12s`. |
-| Gloves of Dazzle | `$3000` | Persistent | Receive a flashbang every `12s`. |
-| Tome of Experience | `$4000` | Instant | Gain `50 XP` immediately. |
-| Tome of Gambling | `$8000` | Instant | Gain a random `50-150 XP`. |
-| Weapon Insurance | `$3500` | Instant | Restore purchased weapons after your next death. |
-| Blademail | `$10000` | Persistent | `50%` chance to reflect `33%` of incoming weapon damage. |
-| Deathbound Bulwark | `$4000` | Persistent | Reduce weapon damage taken by `25%`. |
+| Gloves of Wrath | `$3000` | Persistent | Receive an HE grenade every `12s` (minimum `1s` via `ItemOverrides`). |
+| Gloves of Cloud | `$3000` | Persistent | Receive a smoke grenade every `12s` (minimum `1s` via `ItemOverrides`). |
+| Gloves of Dazzle | `$3000` | Persistent | Receive a flashbang every `12s` (minimum `1s` via `ItemOverrides`). |
+| Tome of Experience | `$4000` | Instant | Gain `50 XP` immediately (blocked at level `16`). |
+| Tome of Gambling | `$8000` | Instant | Gain a random `50-150 XP` (blocked at level `16`). |
+| Weapon Insurance | `$3500` | Instant | Restore purchased weapons after your next death (no duplicate purchase while active). |
+| Blademail | `$10000` | Persistent | `50%` chance to reflect `33%` of incoming weapon damage (capped by pre-hit HP; non-recursive). |
+| Deathbound Bulwark | `$4000` | Persistent | Reduce weapon damage taken by `25%` pre-hit. |
 
 ## Persistent vs instant items
 
 ### Persistent items
 
-Persistent items are stored in the live Warcraft player inventory and re-applied after spawn. They are not currently saved to SQLite, so long-term player progression persistence applies to race XP, level, and ability levels, not item inventory. Their passive effects also participate in hurt-event hooks where relevant, such as:
+Persistent items are stored in the live Warcraft player inventory and re-applied after spawn. They are not currently saved to SQLite, so long-term player progression persistence applies to race XP, level, and ability levels, not item inventory. Their passive effects also participate in pre-damage (`OnPlayerTakeDamagePre`) and hurt-event hooks where relevant:
 
-- lifesteal
-- venom
-- slow on hit
-- damage reflection
-- damage reduction
+- `Talisman of Evasion` and `Deathbound Bulwark` evaluate in CounterStrikeSharp's pre-damage hook (`OnPlayerTakeDamagePre`), enabling mitigation and evasion before HP loss—even on otherwise lethal weapon hits.
+- `Blademail` reflects incoming weapon hits only (ignoring grenades, C4, inferno, world, and scripted/reflected damage), caps reflected damage by pre-hit victim HP, and never recurses or triggers weapon on-hit procs.
+- `Orb of Frost` applies a `0.67x` modifier to `VelocityMultiplier` (a sustained `33%` slow that resists CS2 tagging recovery).
+- `Mask of Death` and `Ring of Regeneration` clamp healing to `MaxHealth` (no overheal), and `Money Siphon Scepter` clamps stolen cash to `mp_maxmoney`.
+- Grenade glove intervals configured via `ItemOverrides` are clamped to at least `1s`.
 
 ### Instant items
 
 Instant items are consumed on purchase and do not occupy an inventory slot:
 
-- Tome of Experience
-- Tome of Gambling
+- Tome of Experience (blocked at max level `16`)
+- Tome of Gambling (blocked at max level `16`)
 - Weapon Insurance
 
-Weapon Insurance is special: it stores a one-time token, snapshots eligible purchased weapons on death, and restores them on the next spawn.
+Weapon Insurance is special: it stores a one-time token (cannot be bought twice while active), snapshots eligible purchased weapons on death while preserving canonical CS2 weapon names (`M4A1-S`, `USP-S`, `CZ75`, `MP5-SD`, `R8 Revolver`, etc.), and restores them on the next spawn.
 
 ## Shop economy notes
 

@@ -64,7 +64,7 @@ Ultimate can be activated by binding it in the console, example
 - **Fireball**: Infuses molotovs with fire magic, causing a huge explosion on impact.
 - **Ice Beam**: Chance to freeze enemies in place.
 - **Mana Shield**: Passive magical shield, which regenerates armor over time.
-- **Teleport**: When you press your ultimate key, you will teleport to the spot you're aiming.
+- **Arcane Dash**: Dash rapidly in the direction you're aiming.
 
 ### Necromancer
 
@@ -127,7 +127,7 @@ Ultimate can be activated by binding it in the console, example
 ## Setup
 
 **Install the Plugin**
-   - Warcraft 4.2.0 uses [CounterStrikeSharp 1.0.381 with runtime](https://github.com/roflmuffin/CounterStrikeSharp/releases/tag/v1.0.381) and [Metamod:Source 2.0 build 1467 or newer with KHook](https://docs.cssharp.dev/docs/guides/getting-started.html).
+   - Warcraft 4.3.1 uses [CounterStrikeSharp 1.0.381 with runtime](https://github.com/roflmuffin/CounterStrikeSharp/releases/tag/v1.0.381) and [Metamod:Source 2.0 build 1467 or newer with KHook](https://docs.cssharp.dev/docs/guides/getting-started.html). Use `css_wcdebug on` to capture gameplay diagnostics without restarting.
    - Install the .NET 10.0.404 SDK or a later 10.0.4xx patch. Open `WarcraftPlugin.sln` in Visual Studio 2026 and choose **Build Solution** with `Release` selected. From this folder, the terminal equivalent is `dotnet build .\WarcraftPlugin.sln -c Release`.
    - Copy the `WarcraftPlugin` folder to `counterstrikesharp -> plugins`
 
@@ -135,7 +135,7 @@ Ultimate can be activated by binding it in the console, example
 Config path: *counterstrikesharp\configs\plugins\WarcraftPlugin\WarcraftPlugin.json*
 ```jsonc
 {
-  "ConfigVersion": 6,
+  "ConfigVersion": 12,
   "DeactivatedClasses": ["Shapeshifter", "Rogue"], //Disables Shapeshifter & Rogue from the plugin
   "ShowCommandAdverts": true, //Enables adverts teaching new players about available commands
   "DefaultClass": "ranger", //Sets the default class for new players

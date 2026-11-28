@@ -11,7 +11,7 @@
 # Warcraft Mod for CS2
 An open-source Warcraft mod for CS2 featuring a fully-fledged RPG system.</br>
 
-⚠️**Notice:** For the latest releases, please visit our [Discord](https://discord.gg/VvD8aUHCNW)
+⚠️**Notice:** This repository is no longer maintained - For the latest releases, please visit our [Discord](https://discord.gg/VvD8aUHCNW)
 
 Repo-authored wiki source pages are available in [wiki/Home.md](wiki/Home.md).
 
@@ -68,7 +68,7 @@ Ultimate can be activated by binding it in the console, example
 - **Fireball**: Infuses molotovs with fire magic, causing a huge explosion on impact.
 - **Ice Beam**: Chance to freeze enemies in place.
 - **Mana Shield**: Passive magical shield, which regenerates armor over time.
-- **Teleport**: When you press your ultimate key, you will teleport to the spot you're aiming.
+- **Arcane Dash**: Dash rapidly in the direction you're aiming.
 
 ### Necromancer
 
@@ -131,8 +131,9 @@ Ultimate can be activated by binding it in the console, example
 ## Setup
 
 **Install the Plugin**
-   - Warcraft 4.2.0 uses [CounterStrikeSharp 1.0.381 with runtime](https://github.com/roflmuffin/CounterStrikeSharp/releases/tag/v1.0.381) and [Metamod:Source 2.0 build 1467 or newer with KHook](https://docs.cssharp.dev/docs/guides/getting-started.html).
+   - Warcraft 4.3.1 uses [CounterStrikeSharp 1.0.381 with runtime](https://github.com/roflmuffin/CounterStrikeSharp/releases/tag/v1.0.381) and [Metamod:Source 2.0 build 1467 or newer with KHook](https://docs.cssharp.dev/docs/guides/getting-started.html). The 4.3.1 ZIP is Windows x64.
    - For a source build, install the [.NET 10.0.404 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) or a later 10.0.4xx patch. Open `WarcraftPlugin/WarcraftPlugin.sln` in Visual Studio 2026, select `Release`, then choose **Build Solution**.
+   - To diagnose a gameplay issue without restarting, run `css_wcdebug on` from the server console or RCON. See the [debug capture command guide](wiki/Commands-and-Binds.md#warcraft-debug-captures) for filters and log locations.
    - Download the latest [Warcraft release](https://github.com/Wngui/CS2WarcraftMod/releases/latest)
    - Copy the `WarcraftPlugin` folder to `counterstrikesharp -> plugins`
    - See [Installation and Upgrade](wiki/Installation-and-Upgrade.md) for the detailed install, upgrade, rollback, and developer build runbook.

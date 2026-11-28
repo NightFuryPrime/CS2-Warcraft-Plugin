@@ -1,6 +1,7 @@
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Utils;
 using System.Drawing;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using WarcraftPlugin.Diagnostics;
 using EngineTrace = CounterStrikeSharp.API.Modules.Utils.Trace;
 
@@ -37,6 +38,8 @@ namespace WarcraftPlugin.Helpers
 
         internal static LineTrace TraceView(Vector origin, QAngle angles, CBaseEntity? ignoreEntity, bool drawResult)
         {
+            using var debug = DebugTrace.BeginPawn(ignoreEntity as CCSPlayerPawn);
+            var started = debug.Includes(DebugCategory.Functions) ? Stopwatch.GetTimestamp() : 0;
             LineTrace result;
             try
             {
@@ -45,15 +48,19 @@ namespace WarcraftPlugin.Helpers
             catch (Exception ex)
             {
                 PersistentLogger.Error(nameof(RayTracer), "CounterStrikeSharp view trace failed.", ex, mirrorConsole: false);
+                debug.Log(DebugCategory.Functions, "trace.view", "failed", "native_exception", started: started);
                 return default;
             }
 
+            LogResult(debug, "trace.view", result, started);
             DrawResult(origin, result, drawResult);
             return result;
         }
 
         internal static LineTrace TraceLine(Vector origin, Vector end, CBaseEntity? ignoreEntity = null, bool drawResult = false)
         {
+            using var debug = DebugTrace.BeginPawn(ignoreEntity as CCSPlayerPawn);
+            var started = debug.Includes(DebugCategory.Functions) ? Stopwatch.GetTimestamp() : 0;
             LineTrace result;
             try
             {
@@ -62,14 +69,29 @@ namespace WarcraftPlugin.Helpers
             catch (Exception ex)
             {
                 PersistentLogger.Error(nameof(RayTracer), "CounterStrikeSharp line trace failed.", ex, mirrorConsole: false);
+                debug.Log(DebugCategory.Functions, "trace.line", "failed", "native_exception", started: started);
                 return default;
             }
 
+            LogResult(debug, "trace.line", result, started);
             DrawResult(origin, result, drawResult);
             return result;
         }
 
         internal static Vector? HitPosition(LineTrace result) => result.State == TraceState.Hit ? result.End : null;
+
+        private static void LogResult(DebugTrace.Scope debug, string name, LineTrace result, long started)
+        {
+            if (started == 0)
+                return;
+            debug.Log(DebugCategory.Functions, name, result.State == TraceState.Failed ? "failed" : "returned",
+                result.State switch
+                {
+                    TraceState.Clear => "clear",
+                    TraceState.Hit => "hit",
+                    _ => "invalid_trace_result"
+                }, result.End is { } end ? new(X: end.X, Y: end.Y, Z: end.Z) : default, started);
+        }
 
         private static LineTrace ReadResult(TraceResult result)
         {
@@ -81,7 +103,7 @@ namespace WarcraftPlugin.Helpers
                 return default;
 
             return result.DidHit()
-                ? new(TraceState.Hit, endpoint, result.HitEntity().Handle)
+                ? new(TraceState.Hit, endpoint, result.HitEntity()?.Handle ?? nint.Zero)
                 : new(TraceState.Clear, endpoint, nint.Zero);
         }
 

@@ -2,6 +2,7 @@ using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Utils;
 using System;
 using System.Drawing;
+using WarcraftPlugin.Models;
 
 namespace WarcraftPlugin.Items;
 
@@ -16,9 +17,25 @@ internal class TomeOfExperience : ShopItem
     [Configurable]
     internal int XpGain { get; set; } = 50;
 
+    internal override bool CanPurchase(WarcraftPlayer wcPlayer, out string failureMessage)
+    {
+        if (wcPlayer == null || wcPlayer.IsMaxLevel || XpGain <= 0)
+        {
+            failureMessage = "Already at maximum level.";
+            return false;
+        }
+
+        failureMessage = null;
+        return true;
+    }
+
     internal override void Apply(CCSPlayerController player)
     {
-        WarcraftPlugin.Instance.XpSystem.AddXp(player, XpGain);
-        player.PrintToChat($" {ChatColors.Gold}+{XpGain} XP{ChatColors.Default}");
+        var xpGain = Math.Max(0, XpGain);
+        if (xpGain <= 0)
+            return;
+
+        WarcraftPlugin.Instance.XpSystem.AddXp(player, xpGain);
+        player.PrintToChat($" {ChatColors.Gold}+{xpGain} XP{ChatColors.Default}");
     }
 }

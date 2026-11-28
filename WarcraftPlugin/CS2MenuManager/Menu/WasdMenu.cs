@@ -47,12 +47,14 @@ public class WasdMenu(string title, BasePlugin plugin) : BaseMenu(title, plugin)
 /// </summary>
 public class WasdMenuInstance : BaseMenuInstance
 {
-    private readonly Dictionary<string, Action> Buttons = [];
+    private readonly List<(PlayerButtons Button, Action Action)> _boundButtons = [];
 
     /// <summary>
     /// Gets the number of items displayed per page.
     /// </summary>
     public override int NumPerPage => 5;
+
+    protected override int ResolveChoiceIndexForItem(int absoluteItemIndex) => absoluteItemIndex;
 
     /// <summary>
     /// Gets or sets the display string for the menu.
@@ -60,7 +62,7 @@ public class WasdMenuInstance : BaseMenuInstance
     public string DisplayString = "";
 
     private PlayerButtons OldButton;
-    private readonly float OldVelocityModifier;
+    private readonly float OldVelocityModifier = 1.0f;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WasdMenuInstance"/> class.
@@ -74,17 +76,20 @@ public class WasdMenuInstance : BaseMenuInstance
 
         Menu.Plugin.RegisterListener<OnTick>(OnTick);
 
-        Buttons = new Dictionary<string, Action>()
-        {
-            { wasdMenu.WasdMenu_ScrollUpKey, ScrollUp },
-            { wasdMenu.WasdMenu_ScrollDownKey, ScrollDown },
-            { wasdMenu.WasdMenu_SelectKey, Choose },
-            { wasdMenu.WasdMenu_PrevKey, PrevSubMenu },
-            { wasdMenu.WasdMenu_ExitKey, () => { if (Menu.ExitButton) Close(true); } }
-        };
+        AddButtonBinding(wasdMenu.WasdMenu_ScrollUpKey, ScrollUp);
+        AddButtonBinding(wasdMenu.WasdMenu_ScrollDownKey, ScrollDown);
+        AddButtonBinding(wasdMenu.WasdMenu_SelectKey, Choose);
+        AddButtonBinding(wasdMenu.WasdMenu_PrevKey, PrevSubMenu);
+        AddButtonBinding(wasdMenu.WasdMenu_ExitKey, () => { if (Menu.ExitButton) Close(true); });
 
         Player.SaveSpeed(ref OldVelocityModifier);
         RestoreMenuState();
+    }
+
+    private void AddButtonBinding(string? keyName, Action action)
+    {
+        if (!string.IsNullOrWhiteSpace(keyName) && ButtonMapping.TryGetValue(keyName, out PlayerButtons mappedBtn))
+            _boundButtons.Add((mappedBtn, action));
     }
 
     /// <summary>
@@ -152,18 +157,23 @@ public class WasdMenuInstance : BaseMenuInstance
     /// </summary>
     public override void Close(bool exitSound)
     {
+        if (IsDisposed)
+            return;
+
         SaveMenuState();
+        DisplayString = string.Empty;
         base.Close(exitSound);
         Menu.Plugin.RemoveListener<OnTick>(OnTick);
 
-        if (Player.IsValid)
+        if (Player != null && Player.IsValid)
         {
-            Player.PrintToCenterHtml(" ");
+            if (!Player.IsBot)
+                Player.PrintToCenterHtml(" ");
 
             if (((WasdMenu)Menu).WasdMenu_FreezePlayer)
                 Player.Unfreeze(OldVelocityModifier);
 
-            if (exitSound && !string.IsNullOrEmpty(Config.Sound.Exit))
+            if (!Player.IsBot && exitSound && !string.IsNullOrEmpty(Config.Sound.Exit))
                 Player.ExecuteClientCommand($"play {Config.Sound.Exit}");
         }
     }
@@ -173,23 +183,30 @@ public class WasdMenuInstance : BaseMenuInstance
     /// </summary>
     public void OnTick()
     {
+        if (IsDisposed || Player == null || !Player.IsValid)
+        {
+            Close(false);
+            return;
+        }
+
         PlayerButtons button = Player.Buttons;
 
-        foreach (KeyValuePair<string, Action> kvp in Buttons)
+        for (int i = 0; i < _boundButtons.Count; i++)
         {
-            if (!ButtonMapping.TryGetValue(kvp.Key, out PlayerButtons mappedBtn))
-                continue;
-
+            var (mappedBtn, action) = _boundButtons[i];
             if ((button & mappedBtn) != 0 || (OldButton & mappedBtn) == 0)
                 continue;
 
-            kvp.Value.Invoke();
+            action.Invoke();
             break;
         }
 
+        if (IsDisposed || !Player.IsValid)
+            return;
+
         OldButton = button;
 
-        if (!string.IsNullOrEmpty(DisplayString))
+        if (!string.IsNullOrEmpty(DisplayString) && !Player.IsBot)
             Player.PrintToCenterHtml(DisplayString);
 
         if (((WasdMenu)Menu).WasdMenu_FreezePlayer)
@@ -208,11 +225,12 @@ public class WasdMenuInstance : BaseMenuInstance
 
         if (option.DisableOption != DisableOption.None)
         {
-            Player.PrintToChat(Player.Localizer("WarnDisabledItem"));
+            if (!Player.IsBot)
+                Player.PrintToChat(Player.Localizer("WarnDisabledItem"));
             return;
         }
 
-        if (!string.IsNullOrEmpty(Config.Sound.Select))
+        if (!Player.IsBot && !string.IsNullOrEmpty(Config.Sound.Select))
             Player.ExecuteClientCommand($"play {Config.Sound.Select}");
 
         SaveMenuState();
@@ -235,7 +253,7 @@ public class WasdMenuInstance : BaseMenuInstance
         else
             Display();
 
-        if (!string.IsNullOrEmpty(Config.Sound.ScrollDown))
+        if (!Player.IsBot && !string.IsNullOrEmpty(Config.Sound.ScrollDown))
             Player.ExecuteClientCommand($"play {Config.Sound.ScrollDown}");
     }
 
@@ -255,16 +273,19 @@ public class WasdMenuInstance : BaseMenuInstance
         else
             Display();
 
-        if (!string.IsNullOrEmpty(Config.Sound.ScrollUp))
+        if (!Player.IsBot && !string.IsNullOrEmpty(Config.Sound.ScrollUp))
             Player.ExecuteClientCommand($"play {Config.Sound.ScrollUp}");
     }
 
     private void SaveMenuState()
     {
-        if (!MenuStateStorage.TryGetValue(Player.SteamID, out var playerStates))
+        if (CapturedSteamId == 0)
+            return;
+
+        if (!MenuStateStorage.TryGetValue(CapturedSteamId, out var playerStates))
         {
             playerStates = [];
-            MenuStateStorage[Player.SteamID] = playerStates;
+            MenuStateStorage[CapturedSteamId] = playerStates;
         }
 
         playerStates[Menu.Title] = new MenuState(
@@ -276,20 +297,27 @@ public class WasdMenuInstance : BaseMenuInstance
 
     private void RestoreMenuState()
     {
-        if (!MenuStateStorage.TryGetValue(Player.SteamID, out var playerStates) ||
+        if (CapturedSteamId == 0 ||
+            !MenuStateStorage.TryGetValue(CapturedSteamId, out var playerStates) ||
             !playerStates.TryGetValue(Menu.Title, out var state))
         {
             return;
         }
 
-        Page = state.Page;
-        CurrentOffset = Math.Clamp(state.CurrentOffset, 0, Math.Max(Menu.ItemOptions.Count - 1, 0));
-        CurrentChoiceIndex = Math.Clamp(state.CurrentChoiceIndex, 0, Math.Max(Menu.ItemOptions.Count - 1, 0));
+        int count = Menu.ItemOptions.Count;
+        if (count <= 0)
+            return;
+
+        int choice = Math.Clamp(state.CurrentChoiceIndex, 0, count - 1);
+        int targetPage = choice / NumPerPage;
+        Page = targetPage;
+        CurrentOffset = targetPage * NumPerPage;
+        CurrentChoiceIndex = choice;
 
         PrevPageOffsets.Clear();
-        foreach (var offset in state.PrevPageOffsets)
+        for (int p = 0; p < targetPage; p++)
         {
-            PrevPageOffsets.Push(offset);
+            PrevPageOffsets.Push(p * NumPerPage);
         }
     }
 
@@ -312,6 +340,9 @@ public static class WasdMenuStateManager
 {
     private static BasePlugin? _plugin;
     private static bool _registered;
+    private static readonly Dictionary<string, CounterStrikeSharp.API.Modules.Commands.CommandInfo.CommandCallback> GlobalKeyCommands = [];
+
+    internal static bool HasGlobalKeyCommands(BasePlugin plugin) => _registered && ReferenceEquals(_plugin, plugin);
 
     public static void RegisterEvents(BasePlugin plugin)
     {
@@ -321,6 +352,21 @@ public static class WasdMenuStateManager
         _plugin = plugin;
         _plugin.RegisterEventHandler<EventPlayerDisconnect>(OnPlayerDisconnect);
         _plugin.RegisterEventHandler<EventRoundEnd>(OnRoundEnd);
+
+        GlobalKeyCommands.Clear();
+        for (int i = 0; i <= 9; i++)
+        {
+            int key = i;
+            string cmd = $"css_{i}";
+            CounterStrikeSharp.API.Modules.Commands.CommandInfo.CommandCallback callback = (player, _) =>
+            {
+                if (player != null && player.IsValid)
+                    MenuManager.OnKeyPress(player, key);
+            };
+            GlobalKeyCommands[cmd] = callback;
+            _plugin.AddCommand(cmd, "Command Key Handler", callback);
+        }
+
         _registered = true;
     }
 
@@ -328,6 +374,10 @@ public static class WasdMenuStateManager
     {
         if (_plugin == null || !_registered)
             return;
+
+        foreach (var kvp in GlobalKeyCommands)
+            _plugin.RemoveCommand(kvp.Key, kvp.Value);
+        GlobalKeyCommands.Clear();
 
         _plugin.DeregisterEventHandler<EventPlayerDisconnect>(OnPlayerDisconnect);
         _plugin.DeregisterEventHandler<EventRoundEnd>(OnRoundEnd);
@@ -338,10 +388,17 @@ public static class WasdMenuStateManager
 
     private static HookResult OnPlayerDisconnect(EventPlayerDisconnect @event, GameEventInfo info)
     {
-        if (@event.Userid != null)
+        var player = @event.Userid;
+        if (player != null && player.IsValid)
         {
-            MenuManager.CloseActiveMenu(@event.Userid);
-            WasdMenuInstance.CleanupPlayerState(@event.Userid.SteamID);
+            ulong steamId = player.SteamID;
+            ulong sessionKey = MenuManager.GetSessionKey(player);
+            MenuManager.CleanupPlayerSession(sessionKey);
+            if (steamId != 0 && steamId != sessionKey)
+                MenuManager.CleanupPlayerSession(steamId);
+            WasdMenuInstance.CleanupPlayerState(steamId);
+            if (sessionKey != 0 && sessionKey != steamId)
+                WasdMenuInstance.CleanupPlayerState(sessionKey);
         }
 
         return HookResult.Continue;

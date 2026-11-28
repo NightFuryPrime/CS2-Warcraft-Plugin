@@ -27,4 +27,9 @@ internal sealed class MenuSessionTracker
         foreach (var steamId in steamIds)
             _generations[steamId]++;
     }
+
+    internal void Remove(ulong key)
+    {
+        _generations.Remove(key);
+    }
 }

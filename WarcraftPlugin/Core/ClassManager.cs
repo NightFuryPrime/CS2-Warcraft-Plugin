@@ -20,6 +20,7 @@ namespace WarcraftPlugin.Core
         private DirectoryInfo _customHeroesFolder;
         private long _customHeroesFilesTimestamp = 0;
         private bool _checkingCustomHeroFiles;
+        private Timer _customHeroWatcherTimer;
         private Config _config;
         private HashSet<string> _customHeroResources = new(StringComparer.OrdinalIgnoreCase);
 
@@ -47,7 +48,10 @@ namespace WarcraftPlugin.Core
                     Console.ForegroundColor = ConsoleColor.Red;
                     var assembly = CustomHero.CompileAndLoadAssemblies(customHeroFiles);
                     Console.ResetColor();
-                    RegisterClasses(assembly);
+                    if (assembly != null)
+                    {
+                        RegisterClasses(assembly);
+                    }
                 }
                 catch
                 {
@@ -81,7 +85,14 @@ namespace WarcraftPlugin.Core
 
             foreach (var heroClass in heroClasses)
             {
-                RegisterClass(heroClass);
+                try
+                {
+                    RegisterClass(heroClass);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[Warcraft] Skipping class '{heroClass.Name}' due to registration error: {ex.Message}");
+                }
             }
         }
 
@@ -140,31 +151,66 @@ namespace WarcraftPlugin.Core
 
         private void TrackCustomClassesChanges()
         {
-            WarcraftPlugin.Instance.AddTimer(5, () =>
+            _customHeroWatcherTimer?.Kill();
+            _customHeroWatcherTimer = WarcraftPlugin.Instance.AddTimer(5, () =>
             {
                 if (_checkingCustomHeroFiles) return;
                 _checkingCustomHeroFiles = true;
 
                 try
                 {
-                    var customHeroFiles = Directory.GetFiles(_customHeroesFolder.FullName, "*.cs");
-                    if (customHeroFiles.Length > 0 && _customHeroesFilesTimestamp != GetLatestTimestamp(customHeroFiles))
-                    {
-                        Console.WriteLine("Reloading custom hero files...");
-                        _classes.Clear();
-                        _classObjects.Clear();
-                        _cachedClasses = null;
-                        CustomHero.UnloadAssembly();
+                    if (_customHeroesFolder == null || !_customHeroesFolder.Exists)
+                        return;
 
-                        //Trigger plugin reload
-                        File.SetLastWriteTime(Path.Combine(_customHeroesFolder.Parent.FullName, "WarcraftPlugin.dll"), DateTime.Now);
+                    var customHeroFiles = Directory.GetFiles(_customHeroesFolder.FullName, "*.cs");
+                    if (customHeroFiles.Length > 0)
+                    {
+                        var latest = GetLatestTimestamp(customHeroFiles);
+                        if (_customHeroesFilesTimestamp != latest)
+                        {
+                            _customHeroesFilesTimestamp = latest;
+                            TouchPluginForHotReload();
+                        }
                     }
+                    else if (_customHeroesFilesTimestamp != 0)
+                    {
+                        _customHeroesFilesTimestamp = 0;
+                        TouchPluginForHotReload();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Warcraft] Custom hero watcher check skipped: {ex.Message}");
                 }
                 finally
                 {
                     _checkingCustomHeroFiles = false;
                 }
             }, TimerFlags.REPEAT);
+        }
+
+        private void TouchPluginForHotReload()
+        {
+            Console.WriteLine("Reloading custom hero files...");
+            var dllPath = Path.Combine(_customHeroesFolder.Parent.FullName, "WarcraftPlugin.dll");
+            if (!File.Exists(dllPath))
+                return;
+
+            try
+            {
+                File.SetLastWriteTime(dllPath, DateTime.Now);
+            }
+            catch (IOException ex)
+            {
+                Console.WriteLine($"[Warcraft] Deferred custom hero reload because plugin DLL is locked: {ex.Message}");
+            }
+        }
+
+        internal void Dispose()
+        {
+            _customHeroWatcherTimer?.Kill();
+            _customHeroWatcherTimer = null;
+            CustomHero.UnloadAssembly();
         }
 
         internal WarcraftClass[] GetAllClasses()

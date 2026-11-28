@@ -5,7 +5,6 @@ using CounterStrikeSharp.API.Modules.Utils;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Linq;
 using WarcraftPlugin.Helpers;
 using WarcraftPlugin.Diagnostics;
 using static CounterStrikeSharp.API.Core.Listeners;
@@ -17,11 +16,21 @@ internal static class WarcraftInvisibilityManager
     private sealed class InvisibleState
     {
         public Color OriginalRender { get; init; }
-        public HashSet<string> Tokens { get; } = [];
+        public Dictionary<string, float> Tokens { get; } = new(StringComparer.Ordinal);
+    }
+
+    private sealed class HiddenPlayerEntry
+    {
+        public CCSPlayerController Controller { get; set; }
+        public IntPtr PawnHandle { get; set; }
+        public int TeamNum { get; set; }
+        public uint ControllerIndex { get; set; }
+        public List<int> EntityIndices { get; } = new(12);
     }
 
     private static readonly Dictionary<IntPtr, InvisibleState> InvisiblePlayers = [];
-    private static readonly List<CCSPlayerController> InvisiblePlayerSnapshot = [];
+    private static readonly List<HiddenPlayerEntry> InvisiblePlayerSnapshot = [];
+    private static readonly Stack<HiddenPlayerEntry> EntryPool = new();
     private static bool _transmitRegistered;
 
     internal static int ActiveCount => InvisiblePlayers.Count;
@@ -41,8 +50,8 @@ internal static class WarcraftInvisibilityManager
             InvisiblePlayers[player.Handle] = state;
         }
 
-        state.Tokens.Add(token);
-        ApplyRender(player, percentInvisibility);
+        state.Tokens[token] = Math.Clamp(percentInvisibility, 0f, 1f);
+        ApplyRender(pawn, state.OriginalRender, GetMaxInvisibility(state.Tokens));
         EnsureTransmitRegistered();
     }
 
@@ -51,28 +60,35 @@ internal static class WarcraftInvisibilityManager
         if (player == null || string.IsNullOrWhiteSpace(token))
             return;
 
-        if (!InvisiblePlayers.TryGetValue(player.Handle, out var state))
+        var handle = player.IsValid ? player.Handle : IntPtr.Zero;
+        if (handle == IntPtr.Zero || !InvisiblePlayers.TryGetValue(handle, out var state))
             return;
 
         state.Tokens.Remove(token);
         if (state.Tokens.Count > 0)
+        {
+            if (player.TryGetAlivePawn(out var activePawn))
+            {
+                ApplyRender(activePawn, state.OriginalRender, GetMaxInvisibility(state.Tokens));
+            }
             return;
+        }
 
-        InvisiblePlayers.Remove(player.Handle);
+        InvisiblePlayers.Remove(handle);
         RestoreRender(player, state.OriginalRender);
         UnregisterTransmitIfUnused();
     }
 
     internal static bool IsInvisible(CCSPlayerController player)
     {
-        return player != null && InvisiblePlayers.ContainsKey(player.Handle);
+        return player != null && player.IsValid && InvisiblePlayers.ContainsKey(player.Handle);
     }
 
     internal static void Reset()
     {
         foreach (var player in PlayerCache.GetPlayers())
         {
-            if (player == null || !InvisiblePlayers.TryGetValue(player.Handle, out var state))
+            if (player == null || !player.IsValid || !InvisiblePlayers.TryGetValue(player.Handle, out var state))
                 continue;
 
             RestoreRender(player, state.OriginalRender);
@@ -91,14 +107,24 @@ internal static class WarcraftInvisibilityManager
         UnregisterTransmitIfUnused();
     }
 
-    private static void ApplyRender(CCSPlayerController player, float percentInvisibility)
+    private static float GetMaxInvisibility(Dictionary<string, float> tokens)
     {
-        var pawn = player.PlayerPawn?.Value;
+        var max = 0f;
+        foreach (var value in tokens.Values)
+        {
+            if (value > max)
+                max = value;
+        }
+        return max;
+    }
+
+    private static void ApplyRender(CCSPlayerPawn pawn, Color originalColor, float percentInvisibility)
+    {
         if (pawn == null || !pawn.IsValid)
             return;
 
         var alpha = Math.Clamp(255 - (int)(255 * percentInvisibility), 0, 255);
-        pawn.SetColor(Color.FromArgb(alpha, 255, 255, 255));
+        pawn.SetColor(Color.FromArgb(alpha, originalColor.R, originalColor.G, originalColor.B));
     }
 
     private static void RestoreRender(CCSPlayerController player, Color color)
@@ -137,6 +163,9 @@ internal static class WarcraftInvisibilityManager
             return;
 
         BuildInvisiblePlayerSnapshot();
+        if (InvisiblePlayerSnapshot.Count == 0)
+            return;
+
         try
         {
             foreach (var (info, viewer) in infoList)
@@ -144,20 +173,41 @@ internal static class WarcraftInvisibilityManager
                 if (viewer == null || !viewer.IsValid || viewer.Team == CsTeam.Spectator)
                     continue;
 
-                foreach (var hidden in InvisiblePlayerSnapshot)
+                var viewerIndex = viewer.Index;
+                var viewerPawn = viewer.PlayerPawn?.Value;
+                var viewerTeamNum = viewerPawn?.IsValid == true ? viewerPawn.TeamNum : (int)viewer.Team;
+                var observerTargetHandle = viewer.Pawn?.Value?.ObserverServices?.ObserverTarget.Value?.Handle ?? IntPtr.Zero;
+
+                for (int i = 0; i < InvisiblePlayerSnapshot.Count; i++)
                 {
-                    if (hidden == null || !hidden.IsValid || hidden.Index == viewer.Index)
+                    var hidden = InvisiblePlayerSnapshot[i];
+                    if (hidden.ControllerIndex == viewerIndex)
                         continue;
 
-                    if (viewer.AllyOf(hidden) || IsObserverTarget(viewer, hidden))
+                    if (hidden.TeamNum == viewerTeamNum)
                         continue;
 
-                    RemovePlayerEntitiesFromTransmit(info.TransmitEntities, hidden);
+                    if (observerTargetHandle != IntPtr.Zero && hidden.PawnHandle == observerTargetHandle)
+                        continue;
+
+                    var indices = hidden.EntityIndices;
+                    var transmitEntities = info.TransmitEntities;
+                    for (int e = 0; e < indices.Count; e++)
+                    {
+                        transmitEntities.Remove(indices[e]);
+                    }
                 }
             }
         }
         finally
         {
+            for (int i = 0; i < InvisiblePlayerSnapshot.Count; i++)
+            {
+                var entry = InvisiblePlayerSnapshot[i];
+                entry.Controller = null;
+                entry.EntityIndices.Clear();
+                EntryPool.Push(entry);
+            }
             InvisiblePlayerSnapshot.Clear();
         }
     }
@@ -167,47 +217,57 @@ internal static class WarcraftInvisibilityManager
         InvisiblePlayerSnapshot.Clear();
         foreach (var player in PlayerCache.GetPlayers())
         {
-            if (player != null && player.PawnIsAlive && InvisiblePlayers.ContainsKey(player.Handle))
-                InvisiblePlayerSnapshot.Add(player);
+            if (player == null || !player.IsValid || !player.PawnIsAlive || !InvisiblePlayers.TryGetValue(player.Handle, out var state))
+                continue;
+
+            // Only strip networked entity transmit for fully invisible players (>= 99%); partial invisibility uses alpha fade only.
+            if (GetMaxInvisibility(state.Tokens) < 0.99f)
+                continue;
+
+            var pawn = player.PlayerPawn?.Value;
+            if (pawn == null || !pawn.IsValid)
+                continue;
+
+            var entry = EntryPool.Count > 0 ? EntryPool.Pop() : new HiddenPlayerEntry();
+            entry.Controller = player;
+            entry.ControllerIndex = player.Index;
+            entry.PawnHandle = player.Pawn?.Value?.Handle ?? pawn.Handle;
+            entry.TeamNum = pawn.TeamNum;
+            entry.EntityIndices.Clear();
+            entry.EntityIndices.Add((int)pawn.Index);
+
+            var weaponServices = pawn.WeaponServices;
+            if (weaponServices != null)
+            {
+                var activeWeapon = weaponServices.ActiveWeapon?.Value;
+                if (activeWeapon != null && activeWeapon.IsValid)
+                    entry.EntityIndices.Add((int)activeWeapon.Index);
+
+                if (weaponServices.MyWeapons != null)
+                {
+                    foreach (var weaponHandle in weaponServices.MyWeapons)
+                    {
+                        var weapon = weaponHandle?.Value;
+                        if (weapon != null && weapon.IsValid &&
+                            (activeWeapon == null || weapon.EntityHandle.Raw != activeWeapon.EntityHandle.Raw))
+                        {
+                            entry.EntityIndices.Add((int)weapon.Index);
+                        }
+                    }
+                }
+            }
+
+            if (pawn.MyWearables != null)
+            {
+                foreach (var wearableHandle in pawn.MyWearables)
+                {
+                    var wearable = wearableHandle?.Value;
+                    if (wearable != null && wearable.IsValid)
+                        entry.EntityIndices.Add((int)wearable.Index);
+                }
+            }
+
+            InvisiblePlayerSnapshot.Add(entry);
         }
-    }
-
-    private static bool IsObserverTarget(CCSPlayerController viewer, CCSPlayerController hidden)
-    {
-        var targetHandle = viewer.Pawn?.Value?.ObserverServices?.ObserverTarget.Value?.Handle ?? IntPtr.Zero;
-        return targetHandle != IntPtr.Zero && hidden.Pawn?.Value?.Handle == targetHandle;
-    }
-
-    private static void RemovePlayerEntitiesFromTransmit(CFixedBitVecBase transmitEntities, CCSPlayerController player)
-    {
-        var pawn = player.PlayerPawn?.Value;
-        if (pawn == null || !pawn.IsValid)
-            return;
-
-        RemoveEntity(transmitEntities, pawn);
-
-        var weaponServices = pawn.WeaponServices;
-        if (weaponServices == null)
-            return;
-
-        var activeWeapon = weaponServices.ActiveWeapon?.Value;
-        if (activeWeapon != null && activeWeapon.IsValid)
-            RemoveEntity(transmitEntities, activeWeapon);
-
-        foreach (var weaponHandle in weaponServices.MyWeapons)
-        {
-            var weapon = weaponHandle?.Value;
-            if (weapon != null && weapon.IsValid &&
-                (activeWeapon == null || weapon.EntityHandle.Raw != activeWeapon.EntityHandle.Raw))
-                RemoveEntity(transmitEntities, weapon);
-        }
-    }
-
-    private static void RemoveEntity(CFixedBitVecBase transmitEntities, CEntityInstance entity)
-    {
-        if (entity == null || !entity.IsValid)
-            return;
-
-        transmitEntities.Remove(entity);
     }
 }

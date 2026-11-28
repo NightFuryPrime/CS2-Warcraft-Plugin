@@ -23,7 +23,7 @@ namespace WarcraftPlugin.Core
             if (player == null || !player.IsValid || player.IsBot)
                 return false;
 
-            var wcPlayer = WarcraftPlugin.Instance.GetWcPlayer(player);
+            var wcPlayer = WarcraftPlugin.Instance?.GetWcPlayer(player);
             if (wcPlayer == null || string.IsNullOrWhiteSpace(wcPlayer.className))
                 return false;
 
@@ -31,11 +31,40 @@ namespace WarcraftPlugin.Core
             return true;
         }
 
+        internal static bool TryCreateFromWcPlayer(WarcraftPlayer wcPlayer, string fallbackName, out PlayerProgressSnapshot snapshot)
+        {
+            snapshot = default;
+
+            if (wcPlayer == null || wcPlayer.CapturedSteamId == 0 || string.IsNullOrWhiteSpace(wcPlayer.className))
+                return false;
+
+            var playerName = !string.IsNullOrWhiteSpace(fallbackName)
+                ? fallbackName
+                : (wcPlayer.CapturedName ?? string.Empty);
+
+            snapshot = new PlayerProgressSnapshot(
+                SteamId: (long)wcPlayer.CapturedSteamId,
+                PlayerName: playerName,
+                CurrentRace: wcPlayer.className,
+                CurrentXp: wcPlayer.currentXp,
+                CurrentLevel: wcPlayer.currentLevel,
+                AmountToLevel: wcPlayer.amountToLevel,
+                Ability1Level: wcPlayer.GetAbilityLevel(0),
+                Ability2Level: wcPlayer.GetAbilityLevel(1),
+                Ability3Level: wcPlayer.GetAbilityLevel(2),
+                Ability4Level: wcPlayer.GetAbilityLevel(3));
+            return true;
+        }
+
         internal static PlayerProgressSnapshot FromPlayer(CCSPlayerController player, WarcraftPlayer wcPlayer)
         {
+            var cleanName = player.GetRealPlayerName();
+            if (!string.IsNullOrWhiteSpace(cleanName))
+                wcPlayer.CapturedName = cleanName;
+
             return new PlayerProgressSnapshot(
                 SteamId: (long)player.SteamID,
-                PlayerName: player.GetRealPlayerName(),
+                PlayerName: cleanName,
                 CurrentRace: wcPlayer.className,
                 CurrentXp: wcPlayer.currentXp,
                 CurrentLevel: wcPlayer.currentLevel,

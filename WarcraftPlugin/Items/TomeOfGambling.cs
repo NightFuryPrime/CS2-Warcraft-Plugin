@@ -3,6 +3,7 @@ using CounterStrikeSharp.API.Modules.Utils;
 using System;
 using System.Drawing;
 using WarcraftPlugin.Helpers;
+using WarcraftPlugin.Models;
 
 namespace WarcraftPlugin.Items;
 
@@ -19,11 +20,27 @@ internal class TomeOfGambling : ShopItem
     [Configurable]
     internal int MaxXpGain { get; set; } = 150;
 
+    internal override bool CanPurchase(WarcraftPlayer wcPlayer, out string failureMessage)
+    {
+        if (wcPlayer == null || wcPlayer.IsMaxLevel || Math.Max(MinXpGain, MaxXpGain) <= 0)
+        {
+            failureMessage = "Already at maximum level.";
+            return false;
+        }
+
+        failureMessage = null;
+        return true;
+    }
+
     internal override void Apply(CCSPlayerController player)
     {
-        var min = Math.Min(MinXpGain, MaxXpGain);
-        var max = Math.Max(MinXpGain, MaxXpGain);
-        var xpGain = RandomProvider.Next(min, max + 1);
+        var min = Math.Max(0, Math.Min(MinXpGain, MaxXpGain));
+        var max = Math.Max(min, Math.Max(MinXpGain, MaxXpGain));
+        if (max <= 0)
+            return;
+
+        var upperExclusive = max == int.MaxValue ? int.MaxValue : max + 1;
+        var xpGain = min == upperExclusive ? min : RandomProvider.Next(min, upperExclusive);
         WarcraftPlugin.Instance.XpSystem.AddXp(player, xpGain);
         player.PrintToChat($" {ChatColors.Gold}+{xpGain} XP{ChatColors.Default}");
     }

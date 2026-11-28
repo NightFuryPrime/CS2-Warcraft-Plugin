@@ -1,3 +1,5 @@
+using System;
+
 namespace WarcraftPlugin.Core;
 
 internal sealed class QueuePressureMonitor
@@ -9,10 +11,16 @@ internal sealed class QueuePressureMonitor
 
     internal QueuePressureMonitor(int queueThreshold = 20, int requiredConsecutiveSamples = 2, int repeatIntervalSamples = 4)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(queueThreshold, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(requiredConsecutiveSamples, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(repeatIntervalSamples, 1);
+
         _queueThreshold = queueThreshold;
         _requiredConsecutiveSamples = requiredConsecutiveSamples;
         _repeatIntervalSamples = repeatIntervalSamples;
     }
+
+    internal void Reset() => _consecutiveHighSamples = 0;
 
     internal bool Observe(int queueDepth)
     {

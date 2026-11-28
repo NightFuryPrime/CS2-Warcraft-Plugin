@@ -30,6 +30,9 @@ namespace WarcraftPlugin.Summons
         internal Zombie(CCSPlayerController owner)
         {
             Owner = owner;
+            if (!Owner.TryGetAlivePawn(out var ownerPawn) || ownerPawn.AbsOrigin == null)
+                return;
+
             Entity = Utilities.CreateEntityByName<CChicken>("chicken");
             if (Entity == null || !Entity.IsValid)
             {
@@ -37,18 +40,32 @@ namespace WarcraftPlugin.Summons
                 return;
             }
 
-            Entity.Teleport(Owner.CalculatePositionInFront(new Vector(RandomProvider.Next(200), RandomProvider.Next(200), 5)), new QAngle(), new Vector());
+            var ownerPos = ownerPawn.AbsOrigin;
+            var desiredPos = Owner.CalculatePositionInFront(new Vector(RandomProvider.Next(200), RandomProvider.Next(200), 5));
+            var startTrace = new Vector(ownerPos.X, ownerPos.Y, ownerPos.Z + 32f);
+            var endTrace = new Vector(desiredPos.X, desiredPos.Y, ownerPos.Z + 32f);
+            var trace = RayTracer.TraceLine(startTrace, endTrace, ownerPawn);
+            var safeOrigin = trace.State == RayTracer.TraceState.Clear
+                ? new Vector(desiredPos.X, desiredPos.Y, ownerPos.Z + 5f)
+                : trace.End != null
+                    ? new Vector(
+                        ownerPos.X + (trace.End.X - ownerPos.X) * 0.75f,
+                        ownerPos.Y + (trace.End.Y - ownerPos.Y) * 0.75f,
+                        ownerPos.Z + 5f)
+                    : new Vector(ownerPos.X, ownerPos.Y, ownerPos.Z + 5f);
+
+            Entity.Teleport(safeOrigin, new QAngle(), Vector.Zero);
             Entity.DispatchSpawn();
             Entity.SetColor(Color.GreenYellow);
             PersistentLogger.Breadcrumb(nameof(Zombie), "Applying zombie entity visual setup.", throttleMs: 0);
-            var skeleton = Entity.CBodyComponent?.SceneNode?.GetSkeletonInstance();
-            if (skeleton != null)
-            {
-                skeleton.Scale = 2f;
-            }
+            Entity.SetScale(2f);
             Entity.Health = _maxHealth;
+            Warcraft.SafeSetStateChanged(Entity, "CBaseEntity", "m_iHealth");
 
-            Warcraft.SpawnParticle(Entity.AbsOrigin.Clone().Add(z: 5), "particles/entity/env_explosion/test_particle_composite_dark_outline_smoke.vpcf");
+            if (Entity.AbsOrigin != null)
+            {
+                Warcraft.SpawnParticle(Entity.AbsOrigin.Clone().Add(z: 5), "particles/entity/env_explosion/test_particle_composite_dark_outline_smoke.vpcf");
+            }
 
             if (Owner.PlayerPawn != null && Owner.PlayerPawn.IsValid)
             {
@@ -66,13 +83,22 @@ namespace WarcraftPlugin.Summons
                 return; // Early return to prevent further execution
             }
 
+            if (Target != null && !Target.IsAlive())
+            {
+                InterestScore = 0;
+                FollowLeader();
+            }
+
             if (InterestScore <= 0)
             {
                 FollowLeader();
             }
 
-            if (Target.IsAlive())
+            if (Target != null && Target.IsAlive())
             {
+                if (LastLeapTick > Server.TickedTime)
+                    LastLeapTick = 0;
+
                 if (LastLeapTick == 0 || LastLeapTick + _leapCooldown + RandomProvider.NextDouble() < Server.TickedTime)
                 {
                     AttackLeap();
@@ -81,25 +107,26 @@ namespace WarcraftPlugin.Summons
             else if (IsFollowingLeader)
             {
                 var ownerPawn = Owner.PlayerPawn?.Value;
-                if (ownerPawn == null) return;
+                if (ownerPawn == null || !ownerPawn.IsValid || ownerPawn.AbsOrigin == null || Entity.AbsOrigin == null) return;
 
                 //Ensure chicken is not stuck
                 float chickenDistanceToPlayer = (ownerPawn.AbsOrigin - Entity.AbsOrigin).Length();
                 if (chickenDistanceToPlayer > 500)
                 {
                     var chickenResetPoint = Owner.CalculatePositionInFront(new Vector(RandomProvider.Next(100), RandomProvider.Next(100), 5));
-                    Entity.AbsOrigin.X = chickenResetPoint.X;
-                    Entity.AbsOrigin.Y = chickenResetPoint.Y;
-                    Entity.AbsOrigin.Z = ownerPawn.AbsOrigin.Z + 5;
-                    Warcraft.SpawnParticle(Entity.AbsOrigin.Clone().Add(z: -50), "particles/entity/env_explosion/test_particle_composite_dark_outline_smoke.vpcf");
+                    var resetOrigin = new Vector(chickenResetPoint.X, chickenResetPoint.Y, ownerPawn.AbsOrigin.Z + 5);
+                    Entity.Teleport(resetOrigin, null, Vector.Zero);
+                    Warcraft.SpawnParticle(resetOrigin.Clone().Add(z: 5), "particles/entity/env_explosion/test_particle_composite_dark_outline_smoke.vpcf");
                     return;
                 }
                 Vector velocity = CircularGetVelocityToPosition(ownerPawn.AbsOrigin, Entity.AbsOrigin);
 
                 //Give them a boost so their little chicken feet can keep up
-                Entity.AbsVelocity.X = Math.Clamp(velocity.X, -300, 300);
-                Entity.AbsVelocity.Y = Math.Clamp(velocity.Y, -300, 300);
-                Entity.AbsVelocity.Z = 10;
+                var followVelocity = new Vector(
+                    Math.Clamp(velocity.X, -300, 300),
+                    Math.Clamp(velocity.Y, -300, 300),
+                    10);
+                Entity.Teleport(null, null, followVelocity);
             }
         }
 
@@ -123,28 +150,29 @@ namespace WarcraftPlugin.Summons
 
         private void AttackLeap()
         {
-            if (Target == null) return;
+            if (Target == null || !Target.IsAlive()) return;
             var targetPawn = Target.PlayerPawn?.Value;
-            if (targetPawn == null || !targetPawn.IsValid) return;
+            if (targetPawn == null || !targetPawn.IsValid || targetPawn.AbsOrigin == null || Entity.AbsOrigin == null) return;
 
             LastLeapTick = Server.TickedTime;
             Attack();
 
             //Leap logic
             Vector velocity = Warcraft.CalculateTravelVelocity(Entity.AbsOrigin, targetPawn.AbsOrigin, 1);
-
-            Entity.AbsVelocity.Z = 400;
-            Entity.AbsVelocity.X = Math.Clamp(velocity.X, -1000, 1000);
-            Entity.AbsVelocity.Y = Math.Clamp(velocity.Y, -1000, 1000);
+            var leapVelocity = new Vector(
+                Math.Clamp(velocity.X, -1000, 1000),
+                Math.Clamp(velocity.Y, -1000, 1000),
+                400);
+            Entity.Teleport(null, null, leapVelocity);
         }
 
         private void Attack()
         {
-            if (Target == null) return;
+            if (Target == null || !Target.IsAlive()) return;
             var targetPawn = Target.PlayerPawn?.Value;
-            if (targetPawn == null || !targetPawn.IsValid) return;
+            if (targetPawn == null || !targetPawn.IsValid || targetPawn.AbsOrigin == null || targetPawn.Collision == null || Entity.AbsOrigin == null) return;
 
-            var playerCollison = targetPawn.Collision.ToBox(targetPawn.AbsOrigin.Clone().Add(z: -60));
+            var playerCollison = targetPawn.Collision.ToBox(targetPawn.AbsOrigin);
 
             //Check if zombie is inside targets collision box
             if (playerCollison.Contains(Entity.AbsOrigin))
@@ -168,11 +196,11 @@ namespace WarcraftPlugin.Summons
 
         internal void SetEnemy(CCSPlayerController enemy)
         {
-            if (!IsValid || !enemy.IsAlive()) return;
+            if (!IsValid || Owner == null || !Owner.IsValid || enemy == null || !enemy.IsAlive() || enemy.AllyOf(Owner) || enemy.Handle == Owner.Handle) return;
             var enemyPawn = enemy.PlayerPawn?.Value;
             if (enemyPawn == null || !enemyPawn.IsValid) return;
 
-            if (Target.IsAlive())
+            if (Target != null && Target.IsAlive())
             {
                 return;
             }

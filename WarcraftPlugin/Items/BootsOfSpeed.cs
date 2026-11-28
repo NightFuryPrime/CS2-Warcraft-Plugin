@@ -22,7 +22,7 @@ internal class BootsOfSpeed : ShopItem
     }
 
     private class BootsOfSpeedEffect(CCSPlayerController owner, float speedModifier)
-        : WarcraftEffect(owner, onTickInterval: 0f)
+        : WarcraftEffect(owner, onTickInterval: 0.25f)
     {
         public override void OnStart()
         {
@@ -31,12 +31,24 @@ internal class BootsOfSpeed : ShopItem
             RefreshPlayerState(Owner);
         }
 
-        public override void OnTick() { }
+        public override void OnTick()
+        {
+            if (!TryGetAliveOwnerPawn(out var pawn))
+                return;
+
+            if (speedModifier > 1f && Math.Abs(pawn.VelocityModifier - 1f) < 0.01f)
+            {
+                RefreshPlayerState(Owner);
+            }
+        }
 
         public override void OnFinish()
         {
-            RemoveStateContributions(Owner);
-            RefreshPlayerState(Owner);
+            if (Owner?.IsValid == true)
+            {
+                RemoveStateContributions(Owner);
+                RefreshPlayerState(Owner);
+            }
         }
     }
 }

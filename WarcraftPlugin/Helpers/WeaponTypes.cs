@@ -12,7 +12,7 @@ namespace WarcraftPlugin.Helpers
 
         public static readonly List<string> Snipers =
         [
-            "sg553", "scar20", "aug", "ssg08", "awp", "g3sg1"
+            "sg553", "sg556", "scar20", "aug", "ssg08", "awp", "g3sg1"
         ];
 
         public static readonly List<string> Rifles =
@@ -22,12 +22,12 @@ namespace WarcraftPlugin.Helpers
 
         public static readonly List<string> SMGs =
         [
-            "mp9", "mac10", "mp7", "ump45", "p90", "bizon"
+            "mp9", "mac10", "mp7", "mp5sd", "ump45", "p90", "bizon"
         ];
 
         public static readonly List<string> Pistols =
         [
-            "glock", "usp_silencer", "p2000", "dualberettas", "p250", "fiveseven", "tec9", "cz75a", "deagle", "revolver"
+            "glock", "usp_silencer", "p2000", "hkp2000", "dualberettas", "elite", "p250", "fiveseven", "tec9", "cz75a", "deagle", "revolver"
         ];
 
         public static readonly List<string> Heavy =
@@ -49,5 +49,12 @@ namespace WarcraftPlugin.Helpers
         public static bool IsShotgun(string weaponName) => Shotguns.Contains(NormalizeName(weaponName));
 
         public static bool IsSniper(string weaponName) => Snipers.Contains(NormalizeName(weaponName));
+
+        public static bool IsKnife(string weaponName)
+        {
+            var normalized = NormalizeName(weaponName);
+            return normalized.StartsWith("knife", StringComparison.Ordinal) ||
+                   normalized.Equals("bayonet", StringComparison.Ordinal);
+        }
     }
 }

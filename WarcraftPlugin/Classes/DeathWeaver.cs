@@ -53,10 +53,20 @@ namespace WarcraftPlugin.Classes
             var chance = RifleSpawnChanceByLevel[chanceIndex];
             if (Warcraft.RollChance(chance))
             {
-                string weapon = Player.Team == CsTeam.CounterTerrorist ? "weapon_m4a1" : "weapon_ak47";
-                var gun = Player.GiveWeapon<CCSWeaponBaseGun>(weapon);
-                gun.SetColor(Color.Red);
-                Player.PrintToChat(" " + Localizer["death_weaver.spawn.rifle"]);
+                Warcraft.NextFrameIfAlive(Player, (player, _) =>
+                {
+                    if (player.GetWarcraftPlayer()?.GetClass() is not DeathWeaver) return;
+                    if (player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist)) return;
+                    if (player.GetWeaponBySlot(gear_slot_t.GEAR_SLOT_RIFLE) != null) return;
+
+                    string weapon = player.Team == CsTeam.CounterTerrorist ? "weapon_m4a1" : "weapon_ak47";
+                    var gun = player.GiveWeapon<CCSWeaponBaseGun>(weapon);
+                    gun?.SetColor(Color.Red);
+                    if (gun != null)
+                    {
+                        player.PrintToChat(" " + Localizer["death_weaver.spawn.rifle"]);
+                    }
+                });
             }
         }
 
@@ -67,12 +77,13 @@ namespace WarcraftPlugin.Classes
             var attacker = hurt.Attacker;
             var victim = hurt.Userid;
             if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive()) return;
+            if (victim.AllyOf(Player) || Warcraft.SuppressesWeaponOnHitProcs || hurt.DmgHealth <= 0) return;
 
             var crippleLevel = WarcraftPlayer.GetAbilityLevel(0);
             if (crippleLevel > 0 && Warcraft.RollChance(33))
             {
                 var duration = MathF.Min(CrippleMaxDuration, CrippleMinDuration + (Math.Max(crippleLevel, 1) - 1) * CrippleDurationStep);
-                new CrippleEffect(Player, victim, duration).Start();
+                CrippleEffect.ApplyOrRefresh(Player, victim, duration);
             }
 
             var frenzyLevel = WarcraftPlayer.GetAbilityLevel(1);
@@ -112,13 +123,13 @@ namespace WarcraftPlugin.Classes
 
             Server.NextFrame(() =>
             {
-                if (!playerToRevive.IsValid || !playerToRevive.IsAlive() || !Player.IsValid || !Player.IsAlive()) return;
+                if (!playerToRevive.TryGetAlivePawn(out var targetPawn) || !Player.TryGetAlivePawn(out var ownerPawn))
+                    return;
 
-                var targetPawn = playerToRevive.PlayerPawn?.Value;
-                var ownerPawn = Player.PlayerPawn?.Value;
-                if (targetPawn == null || ownerPawn == null) return;
-
-                targetPawn.Teleport(Player.CalculatePositionInFront(10, 60), ownerPawn.GetEyeAngles(), new Vector());
+                if (Paladin.TryResolveSafeRevivePosition(Player, ownerPawn, out var revivePos))
+                {
+                    targetPawn.Teleport(revivePos, ownerPawn.GetEyeAngles(), Vector.Zero);
+                }
 
                 var particle = Warcraft.SpawnParticle(playerToRevive.EyePosition(-60), "particles/explosions_fx/explosion_smokegrenade_init.vpcf", 2);
                 particle?.SetParent(targetPawn);
@@ -127,24 +138,51 @@ namespace WarcraftPlugin.Classes
             playerToRevive.PrintToChat(" " + Localizer["death_weaver.revive"]);
             foreach (var x in PlayerCache.GetPlayers())
             {
+                if (x == null || !x.IsValid) continue;
                 x.PrintToChat(" " + Localizer["death_weaver.revive.other", playerToRevive.GetRealPlayerName(), Player.GetRealPlayerName()]);
             }
         }
 
-        internal class CrippleEffect(CCSPlayerController owner, CCSPlayerController victim, float duration) : WarcraftEffect(owner, duration)
+        internal class CrippleEffect(CCSPlayerController attacker, CCSPlayerController victim, float duration) : WarcraftEffect(victim, duration)
         {
-            private readonly CCSPlayerController _victim = victim;
+            private readonly CCSPlayerController _attacker = attacker;
             private CParticleSystem _particle;
+
+            internal static void ApplyOrRefresh(CCSPlayerController attacker, CCSPlayerController victim, float duration)
+            {
+                if (victim == null || !victim.IsValid) return;
+
+                var effects = WarcraftPlugin.Instance?.EffectManager?.GetEffects();
+                if (effects != null)
+                {
+                    for (int i = 0; i < effects.Count; i++)
+                    {
+                        if (effects[i] is CrippleEffect existing && !existing.IsRemoved && existing.Owner?.Handle == victim.Handle)
+                        {
+                            existing.Duration = duration;
+                            existing.RemainingDuration = MathF.Max(existing.RemainingDuration, duration);
+                            existing.LastTick = 0f;
+                            return;
+                        }
+                    }
+                }
+
+                new CrippleEffect(attacker, victim, duration).Start();
+            }
 
             public override void OnStart()
             {
-                if (!_victim.TryGetAlivePawn(out var victimPawn)) return;
-                SetMaxSpeedMultiplier(_victim, 0.7f, "cripple");
-                SetVelocityMultiplier(_victim, 0.7f, "cripple");
-                RefreshPlayerState(_victim);
+                if (!TryGetAliveOwnerPawn(out var victimPawn)) { Destroy(); return; }
+                SetMaxSpeedMultiplier(Owner, 0.7f, "cripple");
+                SetVelocityMultiplier(Owner, 0.7f, "cripple");
+                RefreshPlayerState(Owner);
 
-                Owner.PrintToChat($" {Localizer["death_weaver.cripple", _victim.GetRealPlayerName()]}");
-                _victim.PrintToChat($" {Localizer["death_weaver.cripple.victim", Owner.GetRealPlayerName()]}");
+                var attackerName = _attacker?.IsValid == true ? _attacker.GetRealPlayerName() : string.Empty;
+                if (_attacker?.IsValid == true)
+                {
+                    _attacker.PrintToChat($" {Localizer["death_weaver.cripple", Owner.GetRealPlayerName()]}");
+                }
+                Owner.PrintToChat($" {Localizer["death_weaver.cripple.victim", attackerName]}");
 
                 _particle = Warcraft.SpawnParticle(victimPawn.AbsOrigin, "particles/water_impact/water_foam_01c.vpcf", Duration);
                 _particle?.SetParent(victimPawn);
@@ -152,13 +190,16 @@ namespace WarcraftPlugin.Classes
 
             public override void OnTick()
             {
-                if (!_victim.IsAlive()) { Destroy(); return; }
+                if (!Owner.IsAlive()) { Destroy(); return; }
             }
 
             public override void OnFinish()
             {
-                RemoveStateContributions(_victim, "cripple");
-                RefreshPlayerState(_victim);
+                if (Owner?.IsValid == true)
+                {
+                    RemoveStateContributions(Owner, "cripple");
+                    RefreshPlayerState(Owner);
+                }
                 _particle.RemoveIfValid();
             }
         }

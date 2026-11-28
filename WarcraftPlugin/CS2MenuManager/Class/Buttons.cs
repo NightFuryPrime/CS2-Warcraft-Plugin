@@ -10,7 +10,7 @@ public static class Buttons
     /// <summary>
     /// Gets the dictionary mapping button names to their corresponding <see cref="PlayerButtons"/> values.
     /// </summary>
-    public static readonly IReadOnlyDictionary<string, PlayerButtons> ButtonMapping = new Dictionary<string, PlayerButtons>
+    public static readonly IReadOnlyDictionary<string, PlayerButtons> ButtonMapping = new Dictionary<string, PlayerButtons>(StringComparer.OrdinalIgnoreCase)
     {
         { "Alt1", PlayerButtons.Alt1 },
         { "Alt2", PlayerButtons.Alt2 },

@@ -1,4 +1,5 @@
 using CounterStrikeSharp.API.Core;
+using CounterStrikeSharp.API.Modules.Utils;
 using System;
 using WarcraftPlugin.Helpers;
 
@@ -42,15 +43,41 @@ internal static class BotControl
 
     internal static bool IsValidReviveTarget(CCSPlayerController caster, CCSPlayerController candidate)
     {
+        if (caster?.IsValid != true || candidate?.IsValid != true)
+            return false;
+
+        if (caster.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist))
+            return false;
+
+        if (candidate.ControllingBot || candidate.IsHLTV || (int)candidate.Connected != 0)
+            return false;
+
+        if (IsControlledByAnyPlayer(candidate))
+            return false;
+
         return IsValidReviveTargetState(
-            caster?.IsValid == true,
-            caster?.Handle ?? IntPtr.Zero,
-            (int)(caster?.Team ?? 0),
-            candidate?.IsValid == true,
-            candidate?.Handle ?? IntPtr.Zero,
-            (int)(candidate?.Team ?? 0),
+            true,
+            caster.Handle,
+            (int)caster.Team,
+            true,
+            candidate.Handle,
+            (int)candidate.Team,
             candidate.IsAlive(),
             IsControllerOfBot(candidate, caster));
+    }
+
+    internal static bool IsControlledByAnyPlayer(CCSPlayerController candidate)
+    {
+        if (!candidate.IsBot)
+            return false;
+
+        foreach (var other in PlayerCache.GetPlayers())
+        {
+            if (IsControllerOfBot(other, candidate))
+                return true;
+        }
+
+        return false;
     }
 
     internal static bool IsValidReviveTargetState(

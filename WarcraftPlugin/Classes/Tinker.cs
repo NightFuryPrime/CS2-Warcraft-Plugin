@@ -22,6 +22,9 @@ namespace WarcraftPlugin.Classes
     internal class Tinker : WarcraftClass
     {
         private readonly List<Drone> _drones = [];
+#if WC_SMOKETEST
+        internal Drone? FirstDroneForSmokeTest => _drones.Count == 0 ? null : _drones[0];
+#endif
         private static readonly Vector _droneDefaultPosition = new(70, -70, 90);
         private static readonly int _droneUltimateAmount = 3;
         private Timer _ultimateEndTimer;
@@ -46,7 +49,7 @@ namespace WarcraftPlugin.Classes
         [
             new WarcraftAbility("Attack Drone", "Deploy a drone that attacks nearby enemies. Damage and rocket chance scale with level."),
             new WarcraftAbility("Spare Parts", "4/8/12/16/20% chance to not lose ammo when firing."),
-            new WarcraftAbility("Spring Trap", "Deploy a trap which launches players into the air with 500/1000/1500/2000/2500 force."),
+            new WarcraftAbility("Spring Trap", "Deploy a trap dealing 20 damage and launching enemies with 500/1000/1500/2000/2500 force."),
             new WarcraftCooldownAbility("Drone Swarm", "Summon a swarm of attack drones that damage all nearby enemies.", 50f)
         ];
 
@@ -90,6 +93,8 @@ namespace WarcraftPlugin.Classes
 
         private void PlayerShoot(EventWeaponFire fire)
         {
+            if (fire.Userid?.Handle != Player?.Handle) return;
+
             if (Warcraft.RollAbilityCheck(WarcraftPlayer.GetAbilityLevel(1), 20))
             {
                 var pawn = Player.PlayerPawn?.Value;
@@ -98,13 +103,21 @@ namespace WarcraftPlugin.Classes
                 var activeWeapon = pawn.WeaponServices?.ActiveWeapon?.Value;
                 if (activeWeapon != null && activeWeapon.IsValid)
                 {
-                    activeWeapon.Clip1++;
+                    var maxClip = activeWeapon.As<CCSWeaponBase>()?.VData?.MaxClip1 ?? 0;
+                    if (maxClip > 0 && activeWeapon.Clip1 >= 0 && activeWeapon.Clip1 < maxClip)
+                    {
+                        activeWeapon.Clip1++;
+                        Warcraft.SafeSetStateChanged(activeWeapon, "CBasePlayerWeapon", "m_iClip1");
+                    }
                 }
             }
         }
 
         public override void OnPlayerSpawned()
         {
+            if (Player == null || !Player.IsValid || !Player.IsAlive() || Player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist))
+                return;
+
             if (WarcraftPlayer.GetAbilityLevel(0) > 0)
             {
                 ActivateDrones(1);
@@ -112,14 +125,19 @@ namespace WarcraftPlugin.Classes
 
             if (WarcraftPlayer.GetAbilityLevel(2) > 0)
             {
-                var decoy = Player.GiveWeapon<CDecoyGrenade>("weapon_decoy");
-                if (decoy != null)
+                Warcraft.NextFrameIfAlive(Player, (player, _) =>
                 {
-                    if (decoy.AttributeManager?.Item != null)
+                    if (player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist))
+                        return;
+                    if (player.GetWarcraftPlayer()?.GetClass() is not Tinker || player.GetWarcraftPlayer().GetAbilityLevel(2) <= 0)
+                        return;
+
+                    var decoy = player.GiveWeapon<CDecoyGrenade>("weapon_decoy");
+                    if (decoy?.AttributeManager?.Item != null)
                     {
                         decoy.AttributeManager.Item.CustomName = Localizer["tinker.ability.2"];
                     }
-                }
+                });
             }
         }
 
@@ -182,6 +200,12 @@ namespace WarcraftPlugin.Classes
         {
             DeactivateDrones();
             base.PlayerChangingToAnotherRace();
+        }
+
+        public override void OnPlayerDisconnected()
+        {
+            DeactivateDrones();
+            base.OnPlayerDisconnected();
         }
 
         private void DeactivateDrones()
@@ -247,6 +271,8 @@ namespace WarcraftPlugin.Classes
         #region Trap
         private void DecoyStart(EventDecoyStarted decoy)
         {
+            if (decoy.Userid?.Handle != Player?.Handle) return;
+
             if (WarcraftPlayer.GetAbilityLevel(2) > 0)
             {
                 Utilities.GetEntityFromIndex<CDecoyProjectile>(decoy.Entityid)?.RemoveIfValid();
@@ -254,47 +280,56 @@ namespace WarcraftPlugin.Classes
             }
         }
 
-        internal class SpringTrapEffect(CCSPlayerController owner, float duration, Vector trapPosition) : WarcraftEffect(owner, duration)
+        internal class SpringTrapEffect(CCSPlayerController owner, float duration, Vector trapPosition) : WarcraftEffect(owner, duration, destroyOnDeath: false)
         {
             private CDynamicProp _trap;
-            private Box3d _triggerZone;
             private readonly Vector _trapPosition = trapPosition.Clone();
+            private readonly List<CCSPlayerController> _trapTargets = [];
 
             private bool IsTriggered { get; set; } = false;
 
             public override void OnStart()
             {
-                //trap model
+                //trap model (DispatchSpawnWithModel avoids EF_IN_STAGING_LIST minidump stalls)
                 _trap = Warcraft.CreateEntityByNameSafe<CDynamicProp>("prop_dynamic");
                 if (_trap == null) { Destroy(); return; }
-                _trap.Teleport(trapPosition.Clone().Add(z: -7), new QAngle(), new Vector());
-                _trap.DispatchSpawn();
-                WarcraftPlugin.Instance.DebugSetModel("[Tinker] TurretTrap", _trap, "models/anubis/structures/pillar02_base01.vmdl");
-                _trap.SetModel("models/anubis/structures/pillar02_base01.vmdl");
+                const string trapModel = "models/anubis/structures/pillar02_base01.vmdl";
+                _trap.Teleport(trapPosition.Clone().Add(z: -7), new QAngle(), Vector.Zero);
+                _trap.DispatchSpawnWithModel(trapModel, Owner);
                 _trap.SetScale(0.5f);
-
-                _triggerZone = Warcraft.CreateBoxAroundPoint(trapPosition, 100, 100, 100);
-                //_triggerZone.Show(duration: Duration); //Debug
             }
 
             public override void OnTick()
             {
+                if (Owner == null || !Owner.IsValid)
+                {
+                    Destroy();
+                    return;
+                }
+
                 if (!IsTriggered)
                 {
                     //Find players in trap trigger zone
-                    var players = PlayerCache.GetPlayers();
-                    var playersInHurtZone = players.Where(x =>
+                    _trapTargets.Clear();
+                    foreach (var candidate in PlayerCache.GetPlayers())
                     {
-                        if (!x.PawnIsAlive || x.AllyOf(Owner)) return false;
-                        var pawn = x.PlayerPawn?.Value;
-                        return pawn != null &&
-                               Warcraft.HorizontalDistance(pawn.AbsOrigin, _trapPosition) <= 90f &&
-                               Math.Abs(pawn.AbsOrigin.Z - _trapPosition.Z) <= 120f;
-                    }).ToList();
-                    if (playersInHurtZone.Count != 0)
+                        if (candidate == null || !candidate.IsAlive() || candidate.AllyOf(Owner))
+                            continue;
+                        var pawn = candidate.PlayerPawn?.Value;
+                        if (pawn == null || !pawn.IsValid || pawn.AbsOrigin == null)
+                            continue;
+
+                        if (Warcraft.HorizontalDistance(pawn.AbsOrigin, _trapPosition) <= 90f &&
+                            Math.Abs(pawn.AbsOrigin.Z - _trapPosition.Z) <= 120f)
+                        {
+                            _trapTargets.Add(candidate);
+                        }
+                    }
+
+                    if (_trapTargets.Count != 0)
                     {
                         IsTriggered = true;
-                        TriggerTrap(playersInHurtZone);
+                        TriggerTrap(_trapTargets);
                     }
                 }
             }
@@ -307,19 +342,26 @@ namespace WarcraftPlugin.Classes
                 //Show trap
                 _trap.SetColor(Color.FromArgb(255, 255, 255, 255));
 
+                var wcOwner = Owner?.GetWarcraftPlayer();
+                var abilityLevel = Math.Max(1, wcOwner?.GetAbilityLevel(2) ?? 1);
+                var abilityName = wcOwner?.GetClass()?.GetAbility(2)?.DisplayName ?? "Spring Trap";
+
                 //launch players
                 foreach (var player in playersInTrap)
                 {
                     var playerPawn = player.PlayerPawn?.Value;
-                    if (playerPawn != null)
+                    if (playerPawn != null && playerPawn.IsValid)
                     {
-                        var force = Owner.GetWarcraftPlayer().GetAbilityLevel(2) * 400 + 200;
+                        var force = abilityLevel * 500;
                         playerPawn.ApplyVelocity(new Vector(playerPawn.AbsVelocity.X, playerPawn.AbsVelocity.Y, playerPawn.AbsVelocity.Z + force));
-                        player.TakeDamage(20, Owner, KillFeedIcon.hammer, abilityName: Owner.GetWarcraftPlayer().GetClass().GetAbility(2).DisplayName);
+                        player.TakeDamage(20, Owner, KillFeedIcon.hammer, abilityName: abilityName, damageKind: DamageKind.AbilityDirect);
                     }
                 }
 
                 _trap.EmitSound("security_door.open", volume: 0.7f);
+                var trapToRemove = _trap;
+                _trap = null;
+                WarcraftPlugin.Instance.AddTimer(0.2f, () => trapToRemove?.RemoveIfValid(), TimerFlags.STOP_ON_MAPCHANGE);
 
                 //Clean-up
                 this.Destroy();
@@ -327,7 +369,8 @@ namespace WarcraftPlugin.Classes
 
             public override void OnFinish()
             {
-                _trap?.RemoveIfValid();
+                _trap?.RemoveIfValid(Owner);
+                _trap = null;
             }
         }
         #endregion
@@ -335,18 +378,19 @@ namespace WarcraftPlugin.Classes
         private void Ultimate()
         {
             if (WarcraftPlayer.GetAbilityLevel(3) < 1 || !IsAbilityReady(3)) return;
+            if (!TryGetAlivePawn(out var pawn) || pawn.AbsOrigin == null) return;
 
             StartCooldown(3);
             _ultimateEndTimer?.Kill();
 
             //Ultimate effect
-            var pawn = Player.PlayerPawn?.Value;
-            if (pawn == null) return;
-
             var ultEffect = Warcraft.SpawnParticle(pawn.AbsOrigin.Clone().Add(z: 40), "particles/ui/ui_experience_award_innerpoint.vpcf");
             ultEffect?.SetParent(pawn);
 
             ActivateDrones(_droneUltimateAmount);
+            using var debug = DebugTrace.Begin(Player, this);
+            debug.Log(DebugCategory.Abilities, "tinker.drone_swarm", _drones.Count > 0 ? "activated" : "failed",
+                _drones.Count > 0 ? "drones_active" : "no_drones_spawned", new(Ability: 3, Amount: _drones.Count));
             _ultimateOrbitActive = true;
 
             // Define the offset for each drone's angle based on its index
@@ -363,9 +407,11 @@ namespace WarcraftPlugin.Classes
             {
                 _ultimateOrbitActive = false;
                 _ultimateEndTimer = null;
-                if (Player.IsAlive())
+                if (Player?.IsValid == true && Player.IsAlive() && Player.GetWarcraftPlayer()?.GetClass() == this && WarcraftPlayer.GetAbilityLevel(0) > 0)
                     ActivateDrones(1);
-            });
+                else
+                    DeactivateDrones();
+            }, TimerFlags.STOP_ON_MAPCHANGE);
         }
     }
 }

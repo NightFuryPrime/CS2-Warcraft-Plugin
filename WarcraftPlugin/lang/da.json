@@ -1,12 +1,12 @@
 ﻿{
   //Menu + Core //Menu + Core
-  "menu.selection.left": "<font color='red' class='fontSize-s'>? </font>", // Left selection arrow
-  "menu.selection.right": "<font color='red' class='fontSize-s'> ?</font>", // Right selection arrow
+  "menu.selection.left": "<font color='red' class='fontSize-s'>▶ </font>", // Left selection arrow
+  "menu.selection.right": "<font color='red' class='fontSize-s'> ◀</font>", // Right selection arrow
   "menu.option.select": "Mellemrum", // Space
   "menu.option.select.dead": "E", // E (when dead)
   "menu.option.exit": "Tab", // Tab
-  "menu.option.up": "W?", // W?
-  "menu.option.down": "S?", // S?
+  "menu.option.up": "W↑", // W↑
+  "menu.option.down": "S↓", // S↓
   "menu.exit": "Afslut", // Exit
   "menu.select": "Vælg", // Select
   "menu.navigate": "Naviger", // Navigate
@@ -56,6 +56,7 @@
   "command.addxp": "tilføjxp", // addxp
   "command.skills": "færdigheder", // skills
   "command.shopmenu": "shopmenu", // shopmenu
+  "command.cooldown.test": "testcooldowns",
   "command.help": "kommandoer", // commands
   "command.help.description": "{Green}Skriv {Gold}!class{Green} for at skifte klasse, {Gold}!skills{Green} for at opgradere færdigheder", // Type !class to change class, !skills to upgrade skills
   "command.info": "info,stats,wcinfo",
@@ -92,7 +93,7 @@
   "tinker": "Opfinder", // Tinker
   "shadowblade": "Skyggeklinge", // Shadowblade
   "dwarf_engineer": "Dværgingeniør", // Dwarf Engineer
-  "death_weaver": "Ölüm Dokuyucusu",
+  "death_weaver": "Dødsvæver",
   "hammerstorm": "Hamrestorm",
   "sacred_warrior": "Hellig Kriger",
   "silent_assassin": "Ninja",
@@ -103,18 +104,18 @@
   "barbarian.ability.1": "Kamphærdet", // Battle Hardened
   "barbarian.ability.1.description": "Øger dit helbred med 20/40/60/80/100.", // Increases your health by 20/40/60/80/100.
   "barbarian.ability.2": "Eksploderende tønde", // Exploding Barrel
-  "barbarian.ability.2.description": "3-13% chance for at kaste en eksploderende tønde ved skud (afhænger af våben).", // 3-13% chance to throw an exploding barrel on shot (depends on weapon).
+  "barbarian.ability.2.description": "3–25% chance for at kaste en eksploderende tønde ved skud (afhænger af våben).", // 3-25% chance to throw an exploding barrel on shot (depends on weapon).
   "barbarian.ability.3": "Blodtørst", // Bloodthirst
   "barbarian.ability.3.description": "I 10s: Uendeligt ammunition, 30% mere hastighed og konstant helbredsregeneration.", // For 10s: Infinite ammo, 30% more speed, and constant health regeneration.
 
   "mage.ability.0": "Ildkugle", // Fireball
   "mage.ability.0.description": "Molotovs giver 40/80/120/160/200 skade ved eksplosion.", // Molotovs deal 40/80/120/160/200 damage on explosion.
   "mage.ability.1": "Isstråle", // Ice Beam
-  "mage.ability.1.description": "5/10/15/20/25% chance for at fryse fjender.", // 5/10/15/20/25% chance to freeze enemies.
+  "mage.ability.1.description": "5/10/15/20/25% chance for at fryse fjender på stedet i 0,75s.", // 5/10/15/20/25% chance to freeze enemies in place for 0.75s.
   "mage.ability.2": "Manaskjold", // Mana Shield
   "mage.ability.2.description": "Regenerer 1 rustning hver 5/2.5/1.7/1.3/1s.", // Regenerates 1 armor every 5/2.5/1.7/1.3/1s.
-  "mage.ability.3": "Teleport", // Teleport
-  "mage.ability.3.description": "Teleporterer til sigtet punkt ved ultimativ.", // Teleports to aimed point on ultimate.
+  "mage.ability.3": "Arkanisk Dash", // Arcane Dash
+  "mage.ability.3.description": "Dash hurtigt i den retning, du sigter.", // Dash rapidly in aimed direction.
 
   "necromancer.ability.0": "Livsudtømning", // Life Drain
   "necromancer.ability.0.description": "Healer 6/12/18/24/30% af uddelt skade.", // Heals 6/12/18/24/30% of dealt damage.
@@ -132,10 +133,10 @@
   "paladin.ability.2": "Tugt", // Chastise
   "paladin.ability.2.description": "15/30/45/60/75% chance for at fjerne 5/10/15/20/25 rustning fra fjender.", // 15/30/45/60/75% chance to remove 5/10/15/20/25 armor from enemies.
   "paladin.ability.3": "Guddommelig genopstandelse", // Divine Resurrection
-  "paladin.ability.3.description": "80% chance for at genoplive en faldet allieret. Nedkøling: 60s.", // Revives a random fallen ally.
+  "paladin.ability.3.description": "80% chance for at genoplive en faldet allieret (én gang pr. runde ved succes). Nedkøling: 60s.", // 80% chance to revive a fallen ally (once per round on success).
 
   "ranger.ability.0": "Letfodet", // Fleetfooted
-  "ranger.ability.0.description": "Udfører en dash i luften med 10-2s cooldown (afhænger af niveau).", // Performs an air dash with 10-2s cooldown (depends on level).
+  "ranger.ability.0.description": "Udfører en dash i luften med 18s til 3,6s nedkøling (afhænger af niveau).", // Performs an air dash with 18s to 3.6s cooldown (depends on level).
   "ranger.ability.1": "Fælde", // Trap
   "ranger.ability.1.description": "Placerer en fælde der giver 10/20/30/40/50 skade.", // Places a trap that deals 10/20/30/40/50 damage.
   "ranger.ability.2": "Marksmand", // Marksman
@@ -166,7 +167,7 @@
   "tinker.ability.1": "Reservedele", // Spare Parts
   "tinker.ability.1.description": "4/8/12/16/20% chance for ikke at bruge ammunition.", // 4/8/12/16/20% chance not to use ammo.
   "tinker.ability.2": "Springfælde", // Spring Trap
-  "tinker.ability.2.description": "Udruster en fælde der kaster spillere med 500/1000/1500/2000/2500 kraft.", // Equips a trap that launches players with 500/1000/1500/2000/2500 force.
+  "tinker.ability.2.description": "Udruster en fælde der giver 20 skade og kaster spillere med 500/1000/1500/2000/2500 kraft.", // Equips a trap that deals 20 damage and launches players with 500/1000/1500/2000/2500 force.
   "tinker.ability.3": "Dronesværm", // Drone Swarm
   "tinker.ability.3.description": "Tilkalder en sværm af angrebsdroner.", // Summons a swarm of attack drones.
 
@@ -195,14 +196,14 @@
   "hammerstorm.ability.2": "Krigsbrøl",
   "hammerstorm.ability.2.description": "Giver bonus liv og bevægelseshastighed.",
   "hammerstorm.ability.3": "Guders Styrke",
-  "hammerstorm.ability.3.description": "Øger skade med 25% i 6 sekunder. Nedkøling: 20 sek.",
+  "hammerstorm.ability.3.description": "Øger skade med 25% i 6 sekunder. Nedkøling: 15 sek.",
 
   "sacred_warrior.ability.0": "Indre Vitalitet",
   "sacred_warrior.ability.0.description": "Gendanner passivt 1/2/3/4/5 HP. Når du er under 40% liv, heler du dobbelt så hurtigt.",
   "sacred_warrior.ability.1": "Brændende Spyd",
   "sacred_warrior.ability.1.description": "Mister 5% af maks HP, men antænder fjender. Giver 1/2/3/4/5 skade per sekund i 3 sekunder. Stables op til 3 gange.",
   "sacred_warrior.ability.2": "Bersærkerblod",
-  "sacred_warrior.ability.2.description": "Får 1/2/3/4% bevægelseshastighed for hver 7% af dit liv, du mangler.",
+  "sacred_warrior.ability.2.description": "Får 1/2/3/4/5% bevægelseshastighed for hver 7% af dit liv, du mangler.",
   "sacred_warrior.ability.3": "Livsbrud",
   "sacred_warrior.ability.3.description": "Skader dig selv (20% af maks HP) for at gøre massiv skade (40% af offerets maks HP). Nedkøling: 40 sek.",
   "sacred_warrior.lifebreak.nohp": "Du har brug for mere HP for at bruge Livsbrud!",
@@ -221,7 +222,7 @@
   "death_weaver.ability.1": "Uhellig Raseri",
   "death_weaver.ability.1.description": "25% chance for at give 10/20/30/40/50% ekstra skade.",
   "death_weaver.ability.2": "Nekromant Mester",
-  "death_weaver.ability.2.description": "65/70/75/80/85% chance for at spawne med et stormgevær.",
+  "death_weaver.ability.2.description": "50/62/75/88/100% chance for at spawne med et stormgevær.",
   "death_weaver.ability.3": "Genopliv Skelet",
   "death_weaver.ability.3.description": "80% chance for at genoplive en faldet allieret. Nedkøling: 60s.",
 
@@ -232,11 +233,18 @@
   "paladin.revive.other": "{Green}{0}{Default} er blevet genoplivet af {Gold}{1}", // {0} has been revived by {1}
   "paladin.revive.none": "{Red}Ingen døde allierede at genoplive!", // No dead allies to revive!
   "paladin.revive.fail": "{Red}Guddommelig genopstandelse slog fejl!", // Resurrection failed
+  "paladin.revive.used": "{Red}Guddommelig genopstandelse er allerede brugt i denne runde.",
+  "death_weaver.revive": "{Green}Du er blevet rejst fra graven!",
+  "death_weaver.revive.other": "{Green}{0}{Default} er blevet rejst af {Gold}{1}",
+  "death_weaver.revive.none": "{Red}Ingen faldne allierede at rejse!",
+  "death_weaver.revive.fail": "{Red}Din nekromanti formåede ikke at rejse en sjæl!",
+  "necromancer_classic.revive": "{Green}Du er blevet rejst fra de døde!",
   "death_weaver.cripple": "{Green}Lammet {Default}{0}",
   "death_weaver.cripple.victim": "{Red}Lammet af {Default}{0}",
   "death_weaver.spawn.rifle": "{Green}Spawnet med et stormgevær!",
   "ranger.dash.cooldown": "{Red}Dash{Default} på cooldown!", // Dash on cooldown!
   "ranger.dash.ready": "{Green}Dash{Default} klar!", // Dash ready!
+  "ranger.dash.active": "{Green}[Ranger]{Default} Dashing i luften!",
   "ranger.trappedby": "{red}Fanget af {green}{0}",
   "ranger.trapowner": "{green}Fangede {default}{0}!",
   "rogue.backstab": "{Blue}[Bagholdsangreb] {0} bonus skade", // [Backstab] {0} bonus damage
@@ -269,6 +277,8 @@
   "item.weapon_insurance.description": "Gendan dine nuværende våben næste runde hvis du dør (forbruges ved brug).",
   "item.weapon_insurance.granted": "Våbenforsikringen gendanner dit loadout efter din næste død.",
   "item.weapon_insurance.applied": "Våbenforsikringen gendannede dit loadout.",
+  "item.deathbound_bulwark.name": "Dødsbundet Bolværk",
+  "item.deathbound_bulwark.description": "Reducer indkommende våbenskade med {0}%.",
   "item.blademail.name": "Blademail",
   "item.blademail.description": "{0}% chance for at returnere {1}% af indkommende våbenskade.",
   "item.amulet_of_vitality.name": "Vitalitetsamulet",

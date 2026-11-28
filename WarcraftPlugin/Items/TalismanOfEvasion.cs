@@ -1,6 +1,4 @@
 using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Modules.Events;
-using WarcraftPlugin.Events.ExtendedEvents;
 using System;
 using System.Drawing;
 using WarcraftPlugin.Helpers;
@@ -12,6 +10,7 @@ internal class TalismanOfEvasion : ShopItem
     protected override string Name => "Talisman of Evasion";
     protected override FormattableString Description => $"{EvasionChance * 100}% chance to evade";
     internal override int Price { get; set; } = 4000;
+    internal override int DefensiveOrder => 10;
     internal override Color Color { get; set; } = Color.FromArgb(255, 138, 43, 226); // BlueViolet for evasion/rare  
 
     [Configurable]
@@ -19,11 +18,17 @@ internal class TalismanOfEvasion : ShopItem
 
     internal override void Apply(CCSPlayerController player) { }
 
-    internal override void OnPlayerHurt(EventPlayerHurt @event)
+    internal override HookResult OnTakeDamagePre(in PreDamageContext context)
     {
-        if (Warcraft.RollChance((float)(EvasionChance * 100)))
+        if (!context.IsEnemyAttacker || context.IsWorldOrBomb)
+            return HookResult.Continue;
+
+        if (Warcraft.RollChance((float)(Math.Clamp(EvasionChance, 0.0, 0.9) * 100)))
         {
-            @event.IgnoreDamage();
+            context.VictimPawn?.EmitSound("BulletBy.Subsonic", volume: 0.2f);
+            return HookResult.Handled;
         }
+
+        return HookResult.Continue;
     }
 }

@@ -48,6 +48,18 @@ namespace WarcraftPlugin.Core
         internal int DirtyCount => _persistence.DirtyCount;
         internal int PendingQueueDepth => _dispatcher?.PendingCount ?? 0;
 
+#if WC_SMOKETEST
+        internal Task DeletePlayerProfileForSmokeTestAsync(long steamId)
+        {
+            return _dispatcher.ExecuteAsync("smoketest-cleanup", connection =>
+            {
+                connection.Execute("DELETE FROM `raceinformation` WHERE `steamid` = @steamid;", new { steamid = steamId });
+                connection.Execute("DELETE FROM `players` WHERE `steamid` = @steamid;", new { steamid = steamId });
+                return true;
+            });
+        }
+#endif
+
         internal void CheckQueuePressure()
         {
             var queueDepth = PendingQueueDepth;
@@ -59,6 +71,8 @@ namespace WarcraftPlugin.Core
                     mirrorConsole: true);
             }
         }
+
+        internal void ResetQueuePressureMonitor() => _queuePressureMonitor.Reset();
 
         internal void Initialize(string directory)
         {
@@ -83,38 +97,24 @@ namespace WarcraftPlugin.Core
         internal void MarkPlayerDirty(PlayerProgressSnapshot snapshot, string reason = "progress")
         {
             _persistence.MarkDirty(snapshot);
-
-            if (WarcraftPlugin.Instance.Config?.EnableDebugLogs == true)
-            {
-                WarcraftPlugin.Instance.DebugLog($"Marked player {snapshot.SteamId} dirty for '{reason}'. dirtyCount={DirtyCount}");
-            }
         }
 
-        internal async Task<WarcraftPlayer> LoadPlayerFromDatabase(CCSPlayerController player, XpSystem xpSystem)
-        {
-            if (player == null || !player.IsValid || player.IsBot)
-                return null;
-
-            return await LoadPlayerFromDatabase(
-                player,
-                xpSystem,
-                (long)player.SteamID,
-                player.GetRealPlayerName(),
-                notifyDisabledClass: true).ConfigureAwait(false);
-        }
-
-        internal async Task<WarcraftPlayer> LoadPlayerFromDatabase(
-            CCSPlayerController player,
-            XpSystem xpSystem,
+        internal async Task<LoadedPlayerProfile> LoadPlayerProfileAsync(
             long steamId,
             string playerName,
+            XpSystem xpSystem,
             bool notifyDisabledClass = false)
         {
-            if (player == null || steamId <= 0)
+            if (steamId <= 0 || xpSystem == null)
                 return null;
 
-            var defaultClass = WarcraftPlugin.Instance.classManager.GetDefaultClass();
+            var classManager = WarcraftPlugin.Instance.classManager;
+            var defaultClass = classManager.GetDefaultClass();
             var defaultRace = defaultClass.InternalName;
+            var defaultDisplayName = defaultClass.LocalizedDisplayName;
+            var registeredRaces = new HashSet<string>(
+                classManager.GetAllClasses().Select(x => x.InternalName),
+                StringComparer.Ordinal);
             var initialAmountToLevel = xpSystem.GetXpForLevel(0);
 
             if (_persistence.TryGetDirty(steamId, out var pendingDirty))
@@ -122,50 +122,45 @@ namespace WarcraftPlugin.Core
                 await FlushBatchAsync([pendingDirty], "connect-reconcile").ConfigureAwait(false);
             }
 
-            var dbPlayer = await EnsurePlayerRecordAsync(steamId, playerName, defaultRace).ConfigureAwait(false);
+            var dbPlayer = await EnsurePlayerRecordAsync(steamId, playerName ?? string.Empty, defaultRace).ConfigureAwait(false);
             if (dbPlayer == null)
             {
-                PersistentLogger.Error(nameof(LoadPlayerFromDatabase), $"Failed to load or create player row for steamid={steamId}.");
+                PersistentLogger.Error(nameof(LoadPlayerProfileAsync), $"Failed to load or create player row for steamid={steamId}.");
                 return null;
             }
 
             var currentRace = dbPlayer.CurrentRace;
-            if (!WarcraftPlugin.Instance.classManager.GetAllClasses().Any(x => x.InternalName == currentRace))
+            var wasFallbackRace = false;
+            if (string.IsNullOrWhiteSpace(currentRace) || !registeredRaces.Contains(currentRace))
             {
                 currentRace = defaultRace;
-                if (notifyDisabledClass)
-                {
-                    CounterStrikeSharp.API.Server.NextFrame(() =>
-                    {
-                        if (player.IsValid)
-                            player.PrintToChat(" " + WarcraftPlugin.Instance.Localizer["class.disabled", defaultClass.LocalizedDisplayName]);
-                    });
-                }
-
-                await SaveCurrentClassAsync(steamId, playerName, currentRace, initialAmountToLevel).ConfigureAwait(false);
+                wasFallbackRace = notifyDisabledClass;
+                await SaveCurrentClassAsync(steamId, playerName ?? string.Empty, currentRace, initialAmountToLevel).ConfigureAwait(false);
             }
 
             var raceInformation = await EnsureRaceInformationAsync(steamId, currentRace, initialAmountToLevel).ConfigureAwait(false);
             if (raceInformation == null)
             {
-                PersistentLogger.Error(nameof(LoadPlayerFromDatabase), $"Failed to load race information for steamid={steamId}, race='{currentRace}'.");
+                PersistentLogger.Error(nameof(LoadPlayerProfileAsync), $"Failed to load race information for steamid={steamId}, race='{currentRace}'.");
                 return null;
             }
 
-            var wcPlayer = new WarcraftPlayer(player);
-            wcPlayer.LoadClassInformation(raceInformation, xpSystem);
-            return wcPlayer;
+            return new LoadedPlayerProfile(steamId, currentRace, raceInformation, wasFallbackRace, defaultDisplayName);
         }
 
-        internal async Task<List<ClassInformation>> LoadClassInformationFromDatabase(CCSPlayerController player)
+        internal async Task<List<ClassInformation>> LoadClassInformationFromDatabase(long steamId, PlayerProgressSnapshot? latestSnapshot = null)
         {
-            if (player == null || !player.IsValid || player.IsBot)
+            if (steamId <= 0)
                 return [];
 
-            var steamId = (long)player.SteamID;
-            if (_persistence.TryGetDirty(steamId, out _))
+            if (latestSnapshot.HasValue && _persistence.TryGetDirty(steamId, out _))
             {
-                await SavePlayerToDatabase(player).ConfigureAwait(false);
+                var dirtyEntry = _persistence.MarkDirty(latestSnapshot.Value);
+                await FlushBatchAsync([dirtyEntry], "player-barrier").ConfigureAwait(false);
+            }
+            else if (_persistence.TryGetDirty(steamId, out var pendingDirty))
+            {
+                await FlushBatchAsync([pendingDirty], "player-barrier").ConfigureAwait(false);
             }
 
             return await _dispatcher.ExecuteAsync("load-class-information", connection =>
@@ -181,6 +176,14 @@ namespace WarcraftPlugin.Core
         internal Task SavePlayerToDatabase(CCSPlayerController player)
         {
             if (!PlayerProgressSnapshot.TryCreate(player, out var snapshot))
+                return Task.CompletedTask;
+
+            return SaveSnapshotBarrierAsync(snapshot);
+        }
+
+        internal Task SaveSnapshotBarrierAsync(PlayerProgressSnapshot snapshot)
+        {
+            if (snapshot.SteamId <= 0 || string.IsNullOrWhiteSpace(snapshot.CurrentRace))
                 return Task.CompletedTask;
 
             var dirtyEntry = _persistence.MarkDirty(snapshot);
@@ -202,8 +205,16 @@ namespace WarcraftPlugin.Core
 
         internal async Task FlushAllDirtyAndDrainAsync(string reason, TimeSpan timeout)
         {
-            await FlushDirtyPlayersAsync(reason).WaitAsync(timeout).ConfigureAwait(false);
-            await _dispatcher.DrainAsync(reason, timeout).ConfigureAwait(false);
+            using var cts = new System.Threading.CancellationTokenSource(timeout);
+            try
+            {
+                await FlushDirtyPlayersAsync(reason).WaitAsync(cts.Token).ConfigureAwait(false);
+                await _dispatcher.DrainAsync(reason, cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Timed out flushing and draining SQLite work for '{reason}'.");
+            }
         }
 
         internal Task SaveClients()
@@ -466,6 +477,13 @@ namespace WarcraftPlugin.Core
             _disposed = true;
         }
     }
+
+    internal sealed record LoadedPlayerProfile(
+        long SteamId,
+        string RaceName,
+        ClassInformation RaceInformation,
+        bool WasFallbackRace,
+        string FallbackDisplayName);
 
     internal class DatabasePlayer
     {

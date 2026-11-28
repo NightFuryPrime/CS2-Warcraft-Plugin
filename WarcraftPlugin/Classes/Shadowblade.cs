@@ -9,7 +9,6 @@ using WarcraftPlugin.Core.Effects;
 using WarcraftPlugin.Core.Effects.Shared;
 using System.Collections.Generic;
 using WarcraftPlugin.Events.ExtendedEvents;
-using System.Linq;
 using System;
 
 namespace WarcraftPlugin.Classes
@@ -19,6 +18,7 @@ namespace WarcraftPlugin.Classes
         private const string CloakSpeedKey = "shadowblade-cloak";
         internal const string VenomSourceKey = "shadowblade";
         public override string DisplayName => "Shadowblade";
+        public override bool AppliesDefaultModel => true;
         public override DefaultClassModel DefaultModel => new()
         {
             TModel = "characters/models/ctm_st6/ctm_st6_variantn.vmdl",
@@ -48,36 +48,66 @@ namespace WarcraftPlugin.Classes
         public override void Register()
         {
             RegisterHooks()
-                .Hook<EventPlayerHurt>(PlayerHurt)
+                .Hook<EventPlayerHurt>(PlayerHurt, HookMode.Pre)
                 .Hook<EventPlayerHurtOther>(PlayerHurtOther);
 
             RegisterAbilities()
                 .Bind(3, Ultimate);
         }
 
+        public override HookResult OnTakeDamagePre(CCSPlayerPawn victimPawn, CTakeDamageInfo info)
+        {
+            if (victimPawn == null || !victimPawn.IsValid || info == null || info.Damage <= 0f)
+                return HookResult.Continue;
+
+            var inflictorName = info.Inflictor?.Value is { IsValid: true } inf ? inf.DesignerName : string.Empty;
+            if (inflictorName is "planted_c4" or "trigger_hurt")
+                return HookResult.Continue;
+
+            CCSPlayerController attacker = null;
+            var attackerEnt = info.Attacker?.Value;
+            if (attackerEnt != null && attackerEnt.IsValid)
+            {
+                var designerName = attackerEnt.DesignerName ?? string.Empty;
+                if (designerName == "player" || designerName.Contains("player_pawn", StringComparison.Ordinal))
+                    attacker = attackerEnt.As<CCSPlayerPawn>()?.Controller?.Value?.As<CCSPlayerController>();
+                else if (designerName == "cs_player_controller")
+                    attacker = attackerEnt.As<CCSPlayerController>();
+            }
+
+            if (attacker == null || !attacker.IsValid || attacker.Handle == Player?.Handle || attacker.AllyOf(Player))
+                return HookResult.Continue;
+
+            var evasionLevel = Math.Clamp(WarcraftPlayer.GetAbilityLevel(1), 0, WarcraftPlugin.MaxSkillLevel);
+            if (evasionLevel > 0 && Warcraft.RollAbilityCheck(evasionLevel, 30))
+            {
+                var evadedAmount = Math.Max(1, (int)MathF.Ceiling(info.Damage));
+                Player.PrintToChat(" " + Localizer["shadowblade.evaded", evadedAmount]);
+                attacker.PrintToChat(" " + Localizer["shadowblade.evaded.attacker", Player.GetRealPlayerName()]);
+
+                victimPawn.EmitSound("BulletBy.Subsonic", volume: 0.2f);
+                var particle = Warcraft.SpawnParticle(Player.EyePosition(-50), "particles/explosions_fx/explosion_hegrenade_dirt_ground.vpcf");
+                particle?.SetParent(victimPawn);
+                return HookResult.Handled;
+            }
+
+            return HookResult.Continue;
+        }
+
         private void PlayerHurt(EventPlayerHurt @event)
         {
             var attacker = @event.Attacker;
-            var evasionLevel = Math.Clamp(WarcraftPlayer.GetAbilityLevel(1), 0, WarcraftPlugin.MaxSkillLevel);
-            // Evasion: Chance to dodge damage
-            if (@event.DmgHealth > 0 && evasionLevel > 0 && Warcraft.RollAbilityCheck(evasionLevel, 30))
-            {
-                Player.PrintToChat(" " + Localizer["shadowblade.evaded", @event.DmgHealth]);
-                attacker?.PrintToChat(" " + Localizer["shadowblade.evaded", Player.GetRealPlayerName()]);
-
-                @event.IgnoreDamage();
-                if (!TryGetAlivePawn(out var pawn)) return;
-
-                pawn.EmitSound("BulletBy.Subsonic", volume: 0.2f);
-                var particle = Warcraft.SpawnParticle(Player.EyePosition(-50), "particles/explosions_fx/explosion_hegrenade_dirt_ground.vpcf");
-                particle?.SetParent(pawn);
-
-                return;
-            }
-
-            // Shadowstep
             var shadowstepLevel = Math.Clamp(WarcraftPlayer.GetAbilityLevel(0), 0, WarcraftPlugin.MaxSkillLevel);
-            if (@event.DmgHealth > 0 && attacker != null && attacker.IsValid && attacker.IsAlive() && shadowstepLevel > 0 && Warcraft.RollAbilityCheck(shadowstepLevel, 20))
+            if (@event.DmgHealth > 0 &&
+                @event.Health > 0 &&
+                Player.IsAlive() &&
+                attacker != null &&
+                attacker.IsValid &&
+                attacker.IsAlive() &&
+                attacker.Handle != Player.Handle &&
+                !attacker.AllyOf(Player) &&
+                shadowstepLevel > 0 &&
+                Warcraft.RollAbilityCheck(shadowstepLevel, 20))
             {
                 if (!TryShadowstepTeleport(attacker))
                 {
@@ -88,46 +118,32 @@ namespace WarcraftPlugin.Classes
 
         private void PlayerHurtOther(EventPlayerHurtOther @event)
         {
+            if (Warcraft.SuppressesWeaponOnHitProcs) return;
             var attacker = @event.Attacker;
             var victim = @event.Userid;
-            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive() || victim.AllyOf(Player)) return;
-            if (!IsWeaponEligible(@event.Weapon)) return;
+            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive() || victim.AllyOf(Player) || victim.Handle == Player.Handle) return;
+            if (@event.DmgHealth <= 0 || !IsWeaponEligible(@event.Weapon)) return;
 
             var venomLevel = WarcraftPlayer.GetAbilityLevel(2);
             if (venomLevel > 0)
             {
-                var activeEffects = WarcraftPlugin.Instance.EffectManager
-                    .GetEffectsByType<VenomStrikeEffect>()
-                    .Where(x => x.Matches(Player, victim, VenomSourceKey))
-                    .ToList();
-
-                if (activeEffects.Any())
-                {
-                    foreach (var effect in activeEffects)
-                    {
-                        effect.Refresh(_venomDuration, venomLevel);
-                    }
-                }
-                else
-                {
-                    new VenomStrikeEffect(Player, victim, _venomDuration, venomLevel, VenomSourceKey).Start();
-                }
+                VenomStrikeEffect.ApplyOrRefresh(Player, victim, _venomDuration, venomLevel, VenomSourceKey);
             }
         }
 
-        private static readonly string[] _disallowedWeapons =
-        [
-            "weapon_hegrenade", "weapon_smokegrenade", "weapon_flashbang", "weapon_decoy",
-            "weapon_molotov", "weapon_incgrenade", "weapon_tagrenade", "weapon_breachcharge"
-        ];
-
-        private static bool IsWeaponEligible(string weaponName)
+        private static readonly HashSet<string> DisallowedWeapons = new(StringComparer.OrdinalIgnoreCase)
         {
-            if (string.IsNullOrWhiteSpace(weaponName))
-                return true;
+            "hegrenade", "smokegrenade", "flashbang", "decoy",
+            "molotov", "incgrenade", "inferno", "tagrenade", "breachcharge", "c4", "planted_c4"
+        };
 
-            weaponName = weaponName.ToLowerInvariant();
-            return !_disallowedWeapons.Any(weaponName.Equals);
+        internal static bool IsWeaponEligible(string weaponName)
+        {
+            var normalized = WeaponTypes.NormalizeName(weaponName);
+            if (string.IsNullOrWhiteSpace(normalized))
+                return false;
+
+            return !DisallowedWeapons.Contains(normalized);
         }
 
         private void Ultimate()
@@ -146,6 +162,28 @@ namespace WarcraftPlugin.Classes
         private int _damage = damage;
         private int _totalDamage;
 
+        internal static void ApplyOrRefresh(CCSPlayerController owner, CCSPlayerController victim, float duration, int damage, string sourceKey)
+        {
+            var effects = WarcraftPlugin.Instance?.EffectManager?.GetEffects();
+            if (effects == null)
+                return;
+
+            var refreshed = false;
+            for (int i = 0; i < effects.Count; i++)
+            {
+                if (effects[i] is VenomStrikeEffect venom && !venom.IsRemoved && venom.Matches(owner, victim, sourceKey))
+                {
+                    venom.Refresh(duration, damage);
+                    refreshed = true;
+                }
+            }
+
+            if (!refreshed)
+            {
+                new VenomStrikeEffect(owner, victim, duration, damage, sourceKey).Start();
+            }
+        }
+
         internal bool Matches(CCSPlayerController owner, CCSPlayerController victim, string sourceKey)
         {
             return Owner?.Handle == owner?.Handle &&
@@ -155,8 +193,8 @@ namespace WarcraftPlugin.Classes
 
         private bool IsVictimValid(out CCSPlayerPawn victimPawn)
         {
-            victimPawn = Victim?.PlayerPawn?.Value;
-            if (Victim == null || victimPawn == null || !Victim.IsAlive())
+            victimPawn = null;
+            if (Victim == null || !Victim.TryGetAlivePawn(out victimPawn))
             {
                 Destroy();
                 return false;
@@ -177,27 +215,38 @@ namespace WarcraftPlugin.Classes
             Warcraft.SpawnParticle(pawn.EyePosition(-10), "particles/critters/chicken/chicken_impact_burst_zombie.vpcf", 1);
             pawn.EmitSound("Player.DamageFall.Fem", volume: 0.2f);
             var healthBefore = pawn.Health;
-            Victim.TakeDamage(_damage, Owner, KillFeedIcon.bayonet, damageType: DamageTypes.Poison);
-            var healthAfter = Math.Max(pawn.Health, 0);
+            Victim.TakeDamage(_damage, Owner, KillFeedIcon.bayonet, damageType: DamageTypes.Poison, damageKind: DamageKind.DamageOverTime);
+            var healthAfter = pawn.IsValid ? Math.Max(pawn.Health, 0) : 0;
             var appliedDamage = Math.Max(0, healthBefore - healthAfter);
-            Victim.PrintToChat(" " + Localizer["shadowblade.venomstrike.victim", appliedDamage]);
-            var victimName = Victim.GetRealPlayerName();
-            Owner.PrintToChat($" {ChatColors.Gold}[Venom]{ChatColors.Default} {victimName} -{appliedDamage} HP");
-            _totalDamage += appliedDamage;
+            if (appliedDamage > 0)
+            {
+                if (Victim.IsValid)
+                {
+                    Victim.PrintToChat(" " + Localizer["shadowblade.venomstrike.victim", appliedDamage]);
+                }
+                if (Owner?.IsValid == true)
+                {
+                    var victimName = Victim.IsValid ? Victim.GetRealPlayerName() : "target";
+                    Owner.PrintToChat($" {ChatColors.Gold}[Venom]{ChatColors.Default} {victimName} -{appliedDamage} HP");
+                }
+                _totalDamage += appliedDamage;
+            }
         }
 
         public override void OnFinish()
         {
             if (_totalDamage > 0 && Owner?.IsValid == true)
             {
-                var victimName = Victim?.GetRealPlayerName() ?? "target";
+                var victimName = Victim?.IsValid == true ? Victim.GetRealPlayerName() : "target";
                 Owner.PrintToChat($" {ChatColors.Green}[Venom] {ChatColors.Default}{victimName} took {_totalDamage} damage.");
             }
         }
 
         internal void Refresh(float duration, int damage)
         {
+            Duration = duration;
             RemainingDuration = duration;
+            LastTick = 0f;
             _damage = Math.Max(_damage, damage);
         }
     }
@@ -223,17 +272,17 @@ namespace WarcraftPlugin.Classes
         private bool TryShadowstepTeleport(CCSPlayerController attacker)
         {
             var attackerPawn = attacker.PlayerPawn?.Value;
-            if (attackerPawn == null || !TryGetAlivePawn(out var playerPawn)) return false;
+            if (attackerPawn == null || !attackerPawn.IsValid || !TryGetAlivePawn(out var playerPawn)) return false;
 
             foreach (var (distance, offset) in ShadowstepOffsets)
             {
-                var candidate = attacker.CalculatePositionInFront(distance, attacker.EyeHeight(), offset);
-                if (!HasLineOfSight(attacker, candidate) || !HasShadowstepClearance(candidate))
+                var candidate = attacker.CalculatePositionInFront(distance, 4f, offset);
+                if (!TryGetShadowstepFloor(candidate, out var teleportPos) || !HasLineOfSight(playerPawn, attackerPawn, teleportPos))
                 {
                     continue;
                 }
 
-                playerPawn.Teleport(candidate, attackerPawn.GetEyeAngles(), Vector.Zero);
+                playerPawn.Teleport(teleportPos, attackerPawn.GetEyeAngles(), Vector.Zero);
                 Warcraft.SpawnParticle(playerPawn.AbsOrigin, "particles/survival_fx/danger_zone_loop_black.vpcf", 2);
                 playerPawn.EmitSound("UI.PlayerPingUrgent", volume: 0.2f);
 
@@ -245,17 +294,16 @@ namespace WarcraftPlugin.Classes
             return false;
         }
 
-        private static bool HasLineOfSight(CCSPlayerController attacker, Vector destination)
+        private static bool HasLineOfSight(CCSPlayerPawn playerPawn, CCSPlayerPawn attackerPawn, Vector destination)
         {
-            var attackerPawn = attacker.PlayerPawn?.Value;
-            if (attackerPawn == null) return false;
-
-            var enemyPos = Warcraft.RayTrace(destination, attacker.EyePosition());
-            return enemyPos != null && attackerPawn.CollisionBox().Contains(enemyPos);
+            var traceStart = destination.Clone().Add(z: 48);
+            var trace = RayTracer.TraceLine(traceStart, attackerPawn.EyePosition(), ignoreEntity: playerPawn);
+            return trace.Reaches(attackerPawn.Handle);
         }
 
-        private bool HasShadowstepClearance(Vector destination)
+        private static bool TryGetShadowstepFloor(Vector destination, out Vector teleportPos)
         {
+            teleportPos = null;
             var groundCheckStart = destination.Clone().Add(z: 36);
             var groundCheckEnd = destination.Clone().Add(z: -64);
             var groundPos = Warcraft.RayTrace(groundCheckStart, groundCheckEnd);
@@ -264,9 +312,16 @@ namespace WarcraftPlugin.Classes
                 return false;
             }
 
+            var candidatePos = groundPos.Clone().Add(z: 2f);
+            var headroom = RayTracer.TraceLine(candidatePos.Clone().Add(z: 16f), candidatePos.Clone().Add(z: 72f));
+            if (headroom.State != RayTracer.TraceState.Clear)
+            {
+                return false;
+            }
+
             foreach (var offset in ShadowstepClearanceChecks)
             {
-                var lateralStart = destination.Clone().Add(z: 24);
+                var lateralStart = candidatePos.Clone().Add(z: 24);
                 var lateralEnd = lateralStart.Clone().Add(x: offset.X, y: offset.Y, z: offset.Z);
                 var hit = Warcraft.RayTrace(lateralStart, lateralEnd);
                 if (hit != null && Distance(hit, lateralEnd) > 1f)
@@ -275,6 +330,7 @@ namespace WarcraftPlugin.Classes
                 }
             }
 
+            teleportPos = candidatePos;
             return true;
         }
 
@@ -294,7 +350,7 @@ namespace WarcraftPlugin.Classes
                 duration,
                 onStart: () =>
                 {
-                    if (!Player.TryGetAlivePawn(out var pawn)) return;
+                    if (!Player.TryGetAlivePawn(out _)) return;
                     Player.PrintToCenter(Localizer["rogue.invsible"]);
                     Player.PrintToChat(" " + Localizer["shadowblade.cloak.active", 100]);
                     WarcraftInvisibilityManager.Add(Player, token, 1f);
@@ -305,10 +361,12 @@ namespace WarcraftPlugin.Classes
                 onFinish: () =>
                 {
                     WarcraftInvisibilityManager.Remove(Player, token);
-                    DerivedPlayerStateManager.RemoveContribution(Player, CloakSpeedKey);
-                    DerivedPlayerStateManager.RefreshDerivedPlayerState(Player);
+                    if (Player?.IsValid == true)
+                    {
+                        DerivedPlayerStateManager.RemoveContribution(Player, CloakSpeedKey);
+                        DerivedPlayerStateManager.RefreshDerivedPlayerState(Player);
+                    }
                     if (!Player.IsAlive()) return;
-                    Player.GetWarcraftPlayer().GetClass().SetDefaultAppearance();
                     Player.PrintToCenter(Localizer["rogue.visible"]);
                 });
         }

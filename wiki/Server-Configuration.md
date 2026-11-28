@@ -28,14 +28,14 @@ addons/counterstrikesharp/plugins/WarcraftPlugin/logs
 | `XpPerBombPlant` | `15` | XP for planting |
 | `XpPerBombDefuse` | `20` | XP for defusing |
 | `EnableLevelDifferenceXp` | `true` | Bonus XP for killing higher-level players |
-| `MatchReset` | `false` | Reset stored progression on map cycle |
+| `MatchReset` | `false` | Reset stored SQLite and live in-memory progression on map cycle |
 | `SaveIntervalSeconds` | `120` | Dirty-player autosave interval; `0` disables periodic autosave |
 | `MaxInventoryItems` | `2` | Persistent item carry limit |
 | `EnableBotUltimates` | `true` | Allow bot ultimate controller |
 | `DefaultMenuScale` | `Large` | Default Warcraft menu text scale: `Small`, `Normal`, `Large`, or `ExtraLarge` |
 | `AllowPlayerMenuPreferences` | `true` | Allow players to save `!wcmenu` menu size/type preferences |
 | `DefaultWarcraftMenuType` | `WasdMenu` | Default menu renderer: `WasdMenu`, `CenterHtmlMenu`, `ChatMenu`, or `ConsoleMenu` |
-| `EnableDebugLogs` | `false` | Extra debug logging |
+| `EnableDebugLogs` | `false` | Start one 60-second debug capture at plugin load |
 
 Warcraft cannot reliably detect a player's monitor resolution from the server. Players can use `!wcmenu`, `!warcraftmenu`, or `!menusize` to choose a readable menu size and renderer for their own setup.
 
@@ -53,7 +53,9 @@ Important files:
 - `warcraft-breadcrumbs.log` for high-risk operation breadcrumbs
 - `warcraft-last-breadcrumb.log` for the last recorded breadcrumb before a crash or shutdown
 
-`EnableDebugLogs` controls extra verbose debug output from the plugin. It does not disable the persistent log files above. Those logs are intended to remain available for post-crash analysis even when normal debug spam is off.
+`EnableDebugLogs: true` starts a 60-second capture at plugin load, not indefinite logging. Use [the debug capture commands](Commands-and-Binds#warcraft-debug-captures) to start or stop a capture on a running server. Turning captures off does not disable normal warnings, errors, or breadcrumbs.
+
+Capture files are newline-delimited JSON (`warcraft-debug-*.jsonl`) in the same directory. Each file is capped at 8 MiB; capture retention is seven days or 100 MiB total, pruned when a capture opens or closes. The summary reports skipped or dropped records. Capture traffic uses a separate non-blocking queue from the normal log, and `perf.capture` remains a separate timing diagnostic.
 
 If the server crashes and you do not get a managed stack trace, check `warcraft-last-breadcrumb.log` first. It is designed to show the last risky subsystem entered, such as native tracing, scripted damage, summon updates, or class-change flow.
 
@@ -116,8 +118,8 @@ This means entries such as `Shadowblade`, `shadowblade`, or localized display na
 
 If `MatchReset` is enabled:
 
-- the plugin clears stored progression on map start
-- the plugin clears stored progression on map end
+- the plugin clears both stored SQLite progression and live in-memory player state on map start
+- the plugin clears both stored SQLite progression and live in-memory player state on map end
 
 If `MatchReset` is disabled:
 

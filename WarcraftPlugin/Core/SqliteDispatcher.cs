@@ -14,7 +14,8 @@ namespace WarcraftPlugin.Core
         private readonly Task _workerTask;
 
         private Exception _fatalException;
-        private bool _disposed;
+        private int _disposed;
+        private int _shuttingDown;
         private int _pendingCount;
 
         internal int PendingCount => Math.Max(0, Volatile.Read(ref _pendingCount));
@@ -47,7 +48,15 @@ namespace WarcraftPlugin.Core
 
         internal Task<TResult> ExecuteAsync<TResult>(string description, Func<SqliteConnection, TResult> work)
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _shuttingDown) != 0)
+                return Task.FromException<TResult>(new ObjectDisposedException(nameof(SqliteDispatcher)));
+
+            return EnqueueInternalAsync(description, work);
+        }
+
+        private Task<TResult> EnqueueInternalAsync<TResult>(string description, Func<SqliteConnection, TResult> work)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
                 return Task.FromException<TResult>(new ObjectDisposedException(nameof(SqliteDispatcher)));
 
             if (_fatalException != null)
@@ -67,17 +76,26 @@ namespace WarcraftPlugin.Core
 
         internal Task DrainAsync(string reason, TimeSpan timeout)
         {
-            return ExecuteAsync($"drain:{reason}", _ => { }).WaitAsync(timeout);
+            return EnqueueInternalAsync($"drain:{reason}", _ => (object)null).WaitAsync(timeout);
+        }
+
+        internal Task DrainAsync(string reason, CancellationToken cancellationToken)
+        {
+            return EnqueueInternalAsync($"drain:{reason}", _ => (object)null).WaitAsync(cancellationToken);
         }
 
         internal async Task ShutdownAsync(string reason, TimeSpan timeout)
         {
-            if (_disposed)
+            if (Interlocked.Exchange(ref _shuttingDown, 1) != 0 || Volatile.Read(ref _disposed) != 0)
                 return;
 
             try
             {
                 await DrainAsync(reason, timeout).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort drain before cancelling worker.
             }
             finally
             {
@@ -93,7 +111,8 @@ namespace WarcraftPlugin.Core
                     // Best-effort shutdown. The caller already handled logging.
                 }
 
-                _disposed = true;
+                Volatile.Write(ref _disposed, 1);
+                _shutdownCts.Dispose();
             }
         }
 
@@ -121,28 +140,33 @@ namespace WarcraftPlugin.Core
             }
             catch (OperationCanceledException)
             {
-                // Normal during shutdown.
+                FailRemainingQueuedItems(new OperationCanceledException("SQLite dispatcher stopped."));
             }
             catch (Exception ex)
             {
                 _fatalException = ex;
-                while (_queue.Reader.TryRead(out var workItem))
+                FailRemainingQueuedItems(ex);
+            }
+        }
+
+        private void FailRemainingQueuedItems(Exception ex)
+        {
+            while (_queue.Reader.TryRead(out var workItem))
+            {
+                try
                 {
-                    try
-                    {
-                        workItem.Fail(ex);
-                    }
-                    finally
-                    {
-                        Interlocked.Decrement(ref _pendingCount);
-                    }
+                    workItem.Fail(ex);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _pendingCount);
                 }
             }
         }
 
         public void Dispose()
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0)
                 return;
 
             ShutdownAsync("dispose", TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();

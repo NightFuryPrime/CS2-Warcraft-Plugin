@@ -12,9 +12,10 @@ This handbook documents the current code-truth behavior of the CS2 Warcraft plug
 
 | System | Current value |
 | --- | --- |
-| Runtime version | `4.2.0` |
+| Runtime version | `4.3.1` |
 | CounterStrikeSharp API package | `1.0.381` (`net10.0`) |
 | Config version | `12` |
+| Packaged languages | `5` (`en`, `da`, `de`, `ru`, `tr`) |
 | Races | `14` |
 | Shop items | `18` |
 | Max level per race | `16` |
@@ -46,6 +47,7 @@ This handbook documents the current code-truth behavior of the CS2 Warcraft plug
 | [Items and Shop](Items-and-Shop) | All 18 items, prices, instant vs persistent behavior |
 | [Commands and Binds](Commands-and-Binds) | Player commands, admin commands, aliases, and recommended binds |
 | [Server Configuration](Server-Configuration) | Default config values, unlock thresholds, overrides, and setup notes |
+| [Debugging and Troubleshooting](Debugging-and-Troubleshooting) | Debug capture recipes, log interpretation, crash triage, and bug reports |
 | [Technical Behavior](Technical-Behavior) | Spawn, death, round, bot, database, precache, and custom hero behavior |
 | [Developer Guide](Developer-Guide) | Code structure, contribution recipes, event safety, effects, and testing |
 | [Player Data and Persistence](Player-Data-and-Persistence) | In-memory player state, SQLite schema, dirty snapshots, and save triggers |

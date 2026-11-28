@@ -23,7 +23,7 @@ say !race
 | Open skills menu | `skills`, `level` |
 | Open shop | `shopmenu`, `shop`, `buymenu` |
 | Configure menu display | `wcmenu`, `warcraftmenu`, `menusize` |
-| Show Warcraft info | `info`, `wcinfo` |
+| Show Warcraft info | `info`, `stats`, `wcinfo` |
 | Show help | `rpg_help`, `commands`, `wcs`, `war3menu` |
 
 ## Admin and diagnostics commands
@@ -31,8 +31,8 @@ say !race
 | Purpose | Canonical aliases | Notes |
 | --- | --- | --- |
 | Add XP | `addxp`, `givexp`, `xpadd` | Requires `@css/addxp` |
-| Cooldown diagnostics | `cooldown.test`, `testcooldowns` | Requires `@css/root` |
-| Performance capture | `perf.capture [seconds]` | Requires `@css/root`; captures 10-300 seconds, default 60 |
+| Cooldown diagnostics | `cooldown.test`, `testcooldowns` | Requires `@css/root` in-game; also works from server console / RCON |
+| Performance capture | `perf.capture [seconds]` | Requires `@css/root` in-game; also works from server console / RCON; captures 10-300 seconds, default 60 |
 
 ## Command behavior notes
 
@@ -86,7 +86,27 @@ Depending on how your server exposes chat commands, admins may use either chat-t
 
 ### `!perf.capture [seconds]`
 
-Runs an opt-in performance capture for 10–300 seconds (60 by default). The completion report is written to the persistent Warcraft log and includes min/average/p95/max timings for Warcraft event and tick paths, active effects, drones, invisibility entries, player count, and SQLite queue/dirty-player depth. No samples are stored while a capture is inactive.
+Runs an opt-in performance capture for 10–300 seconds (60 by default), callable from chat/console with `@css/root` or directly from the dedicated server console / RCON. The completion report is written to the persistent Warcraft log and includes min/average/p95/max timings for Warcraft event and tick paths, active effects, drones, invisibility entries, player count, and SQLite queue/dirty-player depth. No samples are stored while a capture is inactive.
+
+### Warcraft debug captures
+
+Use `css_wcdebug` from server console or RCON, or `!wcdebug` in chat with `@css/root`:
+
+```text
+css_wcdebug on
+css_wcdebug on models,abilities 90 hero=tinker
+css_wcdebug on functions,gameplay 60 slot=3
+css_wcdebug status
+css_wcdebug off
+```
+
+One capture can run at a time, for 10 to 300 seconds (60 by default). The capture stops on timeout, map change, plugin unload, or the selected player disconnecting. If you give both a slot and a hero filter, both must match. The slot does not follow a replacement connection. Commands do not change the server config.
+
+Files are written to `addons/counterstrikesharp/plugins/WarcraftPlugin/logs/warcraft-debug-<UTC timestamp>-<capture-id>.jsonl`. Open the file in a text editor and search for the action and reason, such as `tinker.drone_shot` with `blocked_by_wall` or `ultimate` with `on_cooldown`. Use `operationId` to follow related entries within that capture. A returned handler does not prove the ability applied; look for the recorded result. Likewise, a precache request does not prove the asset rendered on a client.
+
+After a crash, match the UTC time against the normal Warcraft and CounterStrikeSharp logs and any crash dump. The last buffered capture lines might not survive a native crash. See [Server Configuration](Server-Configuration#persistent-logs) for the log limits and startup setting.
+
+See [Debugging and Troubleshooting](Debugging-and-Troubleshooting) for recipes by symptom and a PowerShell example for tracing one operation.
 
 ## Help and discoverability
 

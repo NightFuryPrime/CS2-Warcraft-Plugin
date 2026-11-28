@@ -28,7 +28,7 @@ Class changes are race-specific persistence swaps, not a full character wipe. Th
 4. Loads the destination race progress.
 5. Replaces the in-memory player state on `Server.NextFrame()`.
 
-If a player queues a race change while dead, the change is applied on spawn.
+If a player queues a race change while dead, the change is applied on their next round spawn. Reopening `!class`, `!skills`, `!shop`, or `!wcmenu` cleanly supersedes the prior menu session and ignores any stale callbacks from previous menu instances.
 
 ## XP and leveling behavior
 
@@ -92,7 +92,7 @@ This means:
 - A player can have progress on multiple races.
 - Switching race loads that race's saved state instead of resetting it.
 - Shop items persist across spawns only while held in the live `WarcraftPlayer`; they are not currently stored in SQLite.
-- Match resets can wipe stored progression if `MatchReset` is enabled.
+- Match resets wipe both stored SQLite progression and live in-memory player state if `MatchReset` is enabled.
 
 ## Round behavior summary
 

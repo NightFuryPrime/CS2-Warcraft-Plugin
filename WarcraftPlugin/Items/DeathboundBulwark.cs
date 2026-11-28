@@ -1,9 +1,6 @@
 using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Modules.Events;
 using System;
 using System.Drawing;
-using WarcraftPlugin.Events.ExtendedEvents;
-using WarcraftPlugin.Helpers;
 
 namespace WarcraftPlugin.Items;
 
@@ -12,6 +9,7 @@ internal class DeathboundBulwark : ShopItem
     protected override string Name => "Deathbound Bulwark";
     protected override FormattableString Description => $"Reduce weapon damage taken by {(DamageReduction * 100):0.#}%";
     internal override int Price { get; set; } = 4000;
+    internal override int DefensiveOrder => 60;
     internal override Color Color { get; set; } = Color.DarkSlateBlue;
 
     [Configurable]
@@ -19,14 +17,16 @@ internal class DeathboundBulwark : ShopItem
 
     internal override void Apply(CCSPlayerController player) { }
 
-    internal override void OnPlayerHurt(EventPlayerHurt @event)
+    internal override HookResult OnTakeDamagePre(in PreDamageContext context)
     {
-        if (@event == null) return;
-        var incomingHealth = @event.DmgHealth;
-        var incomingArmor = @event.DmgArmor;
-        if (incomingHealth <= 0 && incomingArmor <= 0) return;
+        if (!context.IsWeaponHit || context.Info == null)
+            return HookResult.Continue;
 
-        var reduction = DamageMath.CalculateReduction(incomingHealth, incomingArmor, DamageReduction);
-        @event.IgnoreDamage(reduction.PreventedHealth, reduction.PreventedArmor);
+        var reduction = Math.Clamp(DamageReduction, 0.0, 0.9);
+        if (reduction <= 0.0)
+            return HookResult.Continue;
+
+        context.Info.Damage = MathF.Max(0f, context.Info.Damage * (float)(1.0 - reduction));
+        return HookResult.Continue;
     }
 }

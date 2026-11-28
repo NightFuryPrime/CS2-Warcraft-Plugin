@@ -128,7 +128,8 @@ internal static class ConfigManager
         LoadLanguages(model);
         LoadDefaultMenuType(model);
 
-        Database.CreateDatabase();
+        if (!string.IsNullOrWhiteSpace(Config.MySQL.Host))
+            Database.CreateDatabase();
     }
 
     private static void LoadForceConfig(TomlTable model)
@@ -240,13 +241,19 @@ internal static class ConfigManager
         }
     }
 
-    private static void LoadDefaultMenuType(TomlTable model)
+    internal static void LoadDefaultMenuType(TomlTable model)
     {
-        if (!model.TryGetValue("DefaultMenuType", out object menuTypeObj))
+        if (!model.TryGetValue("DefaultMenuType", out object? menuTypeObj) || menuTypeObj == null)
             return;
 
-        string menuType = menuTypeObj.ToString()!;
-        if (MenuManager.MenuTypesList.ContainsKey(menuType))
+        string? menuType = menuTypeObj switch
+        {
+            TomlTable table when table.TryGetValue("DefaultMenuType", out var nestedObj) => nestedObj?.ToString(),
+            TomlTable table => table.Values.FirstOrDefault()?.ToString(),
+            _ => menuTypeObj.ToString()
+        };
+
+        if (!string.IsNullOrWhiteSpace(menuType) && MenuManager.MenuTypesList.ContainsKey(menuType))
             Config.DefaultMenuType = menuType;
     }
 }

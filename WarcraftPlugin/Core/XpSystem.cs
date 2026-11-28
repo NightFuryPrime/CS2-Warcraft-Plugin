@@ -39,16 +39,17 @@ namespace WarcraftPlugin.Core
             return _levelXpRequirement[level];
         }
 
-        internal void AddXp(CCSPlayerController player, int xpToAdd)
+        internal bool AddXp(CCSPlayerController player, int xpToAdd)
         {
+            if (xpToAdd <= 0) return false;
             var wcPlayer = _plugin.GetWcPlayer(player);
-            if (wcPlayer == null) return;
+            if (wcPlayer == null) return false;
 
-            if (wcPlayer.GetLevel() >= WarcraftPlugin.MaxLevel) return;
+            if (wcPlayer.GetLevel() >= WarcraftPlugin.MaxLevel) return false;
 
             wcPlayer.currentXp += xpToAdd;
 
-            while (wcPlayer.currentXp >= wcPlayer.amountToLevel)
+            while (wcPlayer.currentXp >= wcPlayer.amountToLevel && wcPlayer.amountToLevel > 0)
             {
                 wcPlayer.currentXp = wcPlayer.currentXp - wcPlayer.amountToLevel;
                 GrantLevel(wcPlayer);
@@ -56,18 +57,20 @@ namespace WarcraftPlugin.Core
                 if (wcPlayer.GetLevel() >= WarcraftPlugin.MaxLevel)
                 {
                     _plugin.MarkPlayerProgressDirty(player, "xp-gain");
-                    return;
+                    return true;
                 }
             }
 
             _plugin.MarkPlayerProgressDirty(player, "xp-gain");
+            return true;
         }
 
         internal void AddXpWithMessage(CCSPlayerController player, int xpToAdd, string localizationKey, params object[] extraArgs)
         {
             if (player == null || xpToAdd <= 0) return;
 
-            AddXp(player, xpToAdd);
+            if (!AddXp(player, xpToAdd))
+                return;
 
             var argsLength = extraArgs?.Length ?? 0;
             var formatterArgs = new object[1 + argsLength];
@@ -108,13 +111,13 @@ namespace WarcraftPlugin.Core
 
         internal void RecalculateXpForLevel(WarcraftPlayer wcPlayer)
         {
-            if (wcPlayer.currentLevel == WarcraftPlugin.MaxLevel)
+            if (wcPlayer.currentLevel >= WarcraftPlugin.MaxLevel)
             {
                 wcPlayer.amountToLevel = 0;
                 return;
             }
 
-            wcPlayer.amountToLevel = GetXpForLevel(wcPlayer.currentLevel);
+            wcPlayer.amountToLevel = GetXpForLevel(Math.Max(0, wcPlayer.currentLevel));
         }
 
         [Obsolete("Use AbilityProgression.GetFreeSkillPoints instead")]
@@ -137,7 +140,7 @@ namespace WarcraftPlugin.Core
             if (headshot)
                 xpHeadshot = Convert.ToInt32(_config.XpPerKill * _config.XpHeadshotModifier);
 
-            if (weaponName.StartsWith("knife"))
+            if (!string.IsNullOrEmpty(weaponName) && WeaponTypes.IsKnife(weaponName))
             {
                 xpKnife = Convert.ToInt32(_config.XpPerKill * _config.XpKnifeModifier);
             }
@@ -161,7 +164,8 @@ namespace WarcraftPlugin.Core
                 }
             }
 
-            AddXp(attacker, xpToAdd);
+            if (!AddXp(attacker, xpToAdd))
+                return;
 
             string hsBonus = xpHeadshot != 0 ? $"(+{xpHeadshot} {_localizer["xp.bonus.headshot"]})" : "";
             string knifeBonus = xpKnife != 0 ? $"(+{xpKnife} {_localizer["xp.bonus.knife"]})" : "";

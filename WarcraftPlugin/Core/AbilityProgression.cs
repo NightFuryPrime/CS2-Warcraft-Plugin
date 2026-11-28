@@ -12,11 +12,16 @@ namespace WarcraftPlugin.Core
         {
             if (wcPlayer == null) return 0;
 
-            var abilityCount = wcPlayer.GetClass().Abilities.Count;
-            var abilityLevels = Enumerable.Range(0, abilityCount)
-                .Select(wcPlayer.GetAbilityLevel);
+            var wcClass = wcPlayer.GetClass();
+            var abilityCount = Math.Min(wcClass?.Abilities?.Count ?? 4, 4);
+            var totalPointsUsed = 0;
+            for (int i = 0; i < abilityCount; i++)
+            {
+                totalPointsUsed += wcPlayer.GetAbilityLevel(i);
+            }
 
-            return GetFreeSkillPoints(wcPlayer.GetLevel(), abilityLevels);
+            var clampedLevel = Math.Clamp(wcPlayer.GetLevel(), 0, WarcraftPlugin.MaxLevel);
+            return Math.Max(0, clampedLevel - totalPointsUsed);
         }
 
         internal static int GetFreeSkillPoints(int level, IEnumerable<int> abilityLevels)
@@ -30,17 +35,29 @@ namespace WarcraftPlugin.Core
         {
             if (wcPlayer == null) return;
             var wcClass = wcPlayer.GetClass();
+            var abilityCount = Math.Min(wcClass?.Abilities?.Count ?? 4, 4);
+            if (abilityCount <= 0)
+                return;
 
+            Span<int> available = stackalloc int[4];
             while (GetFreeSkillPoints(wcPlayer) > 0)
             {
-                var available = Enumerable.Range(0, wcClass.Abilities.Count)
-                    .Where(i => wcPlayer.GetAbilityLevel(i) < WarcraftPlayer.GetMaxAbilityLevel(i)
-                                && (i != WarcraftPlayer.UltimateAbilityIndex || wcPlayer.IsMaxLevel))
-                    .ToList();
-                if (available.Count == 0)
+                int count = 0;
+                for (int i = 0; i < abilityCount; i++)
+                {
+                    if (wcPlayer.GetAbilityLevel(i) < WarcraftPlayer.GetMaxAbilityLevel(i) &&
+                        (i != WarcraftPlayer.UltimateAbilityIndex || wcPlayer.IsMaxLevel))
+                    {
+                        available[count++] = i;
+                    }
+                }
+
+                if (count == 0)
                     break;
-                var index = available[RandomProvider.Next(available.Count)];
-                wcPlayer.GrantAbilityLevel(index);
+
+                var index = available[RandomProvider.Next(count)];
+                if (!wcPlayer.GrantAbilityLevel(index))
+                    break;
             }
         }
     }

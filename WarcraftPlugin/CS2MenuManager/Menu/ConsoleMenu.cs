@@ -49,6 +49,9 @@ public class ConsoleMenuInstance(CCSPlayerController player, IMenu menu) : BaseM
     /// </summary>
     public override void Display()
     {
+        if (IsDisposed || Player == null || !Player.IsValid)
+            return;
+
         StringBuilder builder = new();
 
         builder.AppendLine(Menu.Title);

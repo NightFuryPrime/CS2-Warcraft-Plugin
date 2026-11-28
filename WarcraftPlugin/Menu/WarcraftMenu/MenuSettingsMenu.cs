@@ -20,7 +20,7 @@ internal static class MenuSettingsMenu
         foreach (WarcraftMenuScale scale in Enum.GetValues<WarcraftMenuScale>())
         {
             var current = scale;
-            var selected = preference.Scale == current ? $"{ChatColors.Green}*" : string.Empty;
+            var selected = preference.Scale == current ? "<font color='green'>*</font>" : string.Empty;
             builder.AddOption(
                 $"<font color='white' class='{FontSizes.FontSizeSm}'>Size: {current} {selected}</font>",
                 null,
@@ -33,7 +33,7 @@ internal static class MenuSettingsMenu
         foreach (WarcraftMenuType type in Enum.GetValues<WarcraftMenuType>())
         {
             var current = type;
-            var selected = preference.Type == current ? $"{ChatColors.Green}*" : string.Empty;
+            var selected = preference.Type == current ? "<font color='green'>*</font>" : string.Empty;
             builder.AddOption(
                 $"<font color='white' class='{FontSizes.FontSizeSm}'>Type: {DisplayType(current)} {selected}</font>",
                 null,

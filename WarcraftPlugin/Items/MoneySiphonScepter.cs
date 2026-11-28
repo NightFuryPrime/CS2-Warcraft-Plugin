@@ -1,4 +1,5 @@
 using CounterStrikeSharp.API.Core;
+using CounterStrikeSharp.API.Modules.Cvars;
 using WarcraftPlugin.Events.ExtendedEvents;
 using System;
 using WarcraftPlugin.Helpers;
@@ -9,6 +10,11 @@ namespace WarcraftPlugin.Items;
 
 internal class MoneySiphonScepter : ShopItem
 {
+#pragma warning disable CS0618 // CounterStrikeSharp 1.0.381 only exposes C++ engine ConVar lookup via ConVar.Find.
+    private static ConVar? _maxMoneyConVar;
+    private static bool _maxMoneyLookupAttempted;
+#pragma warning restore CS0618
+
     protected override string Name => "Money Siphon Scepter";
     protected override FormattableString Description => $"Steal {MoneyStealPercent * 100}% of enemy money on hit";
     internal override int Price { get; set; } = 3000;
@@ -19,8 +25,22 @@ internal class MoneySiphonScepter : ShopItem
 
     internal override void Apply(CCSPlayerController player) { }
 
+    private static int GetMaxMoney()
+    {
+        if (!_maxMoneyLookupAttempted)
+        {
+            _maxMoneyLookupAttempted = true;
+#pragma warning disable CS0618
+            _maxMoneyConVar = ConVar.Find("mp_maxmoney");
+#pragma warning restore CS0618
+        }
+
+        return _maxMoneyConVar?.GetPrimitiveValue<int>() ?? 16000;
+    }
+
     internal override void OnPlayerHurtOther(EventPlayerHurtOther @event)
     {
+        if (@event.DmgHealth <= 0) return;
         if (@event.Attacker == null || !@event.Attacker.IsAlive()) return;
         if (@event.Userid == null || !@event.Userid.IsAlive()) return;
 
@@ -34,14 +54,15 @@ internal class MoneySiphonScepter : ShopItem
             int stealAmount = (int)Math.Floor(victimMoney * MoneyStealPercent);
             if (stealAmount <= 0) return;
 
-            victimServices.Account -= stealAmount;
-            attackerServices.Account += stealAmount;
+            var maxMoney = GetMaxMoney();
+            victimServices.Account = Math.Max(0, victimMoney - stealAmount);
+            attackerServices.Account = Math.Min(maxMoney, attackerServices.Account + stealAmount);
 
             Utilities.SetStateChanged(@event.Userid, "CCSPlayerController", "m_pInGameMoneyServices");
             Utilities.SetStateChanged(@event.Attacker, "CCSPlayerController", "m_pInGameMoneyServices");
 
-            @event.Attacker.PrintToChat($" {Localizer["item.money_siphon_scepter.steal", stealAmount, @event.Userid.PlayerName]}");
-            @event.Userid.PrintToChat($" {Localizer["item.money_siphon_scepter.stolen", stealAmount, @event.Attacker.PlayerName]}");
+            @event.Attacker.PrintToChat($" {Localizer["item.money_siphon_scepter.steal", stealAmount, @event.Userid.GetRealPlayerName()]}");
+            @event.Userid.PrintToChat($" {Localizer["item.money_siphon_scepter.stolen", stealAmount, @event.Attacker.GetRealPlayerName()]}");
         }
         catch
         {

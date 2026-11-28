@@ -27,7 +27,8 @@ namespace WarcraftPlugin.Classes
 
         public override List<string> PreloadResources =>
         [
-            "models/cs_italy/props/barrel/italy_barrel_wood_1.vmdl"
+            "models/cs_italy/props/barrel/italy_barrel_wood_1.vmdl",
+            "particles/explosions_fx/explosion_hegrenade_brief.vpcf"
         ];
 
         public override Color DefaultColor => Color.Brown;
@@ -36,7 +37,7 @@ namespace WarcraftPlugin.Classes
         [
             new WarcraftAbility("Carnage", "Deal an extra 5/10/15/20/25 damage with shotguns."),
             new WarcraftAbility("Battle-Hardened", "Increase your health by 20/40/60/80/100."),
-            new WarcraftAbility("Throwing Axe", "Chance to throw an exploding barrel when firing (around 3–13% per shot depending on weapon)."),
+            new WarcraftAbility("Throwing Axe", "Chance to throw an exploding barrel when firing (3–25% per shot depending on weapon)."),
             new WarcraftCooldownAbility("Bloodlust", "For 10s gain infinite ammo, 30% more speed and constant health regen.", 50f)
         ];
 
@@ -58,16 +59,15 @@ namespace WarcraftPlugin.Classes
 
         private void PlayerShoot(EventWeaponFire @event)
         {
-            var pawn = Player?.PlayerPawn?.Value;
-            if (pawn == null) return;
+            if (!TryGetAlivePawn(out var pawn)) return;
 
-            var activeWeapon = pawn.WeaponServices?.ActiveWeapon.Value;
+            var activeWeapon = pawn.WeaponServices?.ActiveWeapon?.Value;
             if (activeWeapon != null && activeWeapon.IsValid && activeWeapon.VData != null)
             {
                 var maxClip = activeWeapon.VData.MaxClip1;
-                if (maxClip == 0) return;
+                if (maxClip <= 1) return;
 
-                var maxChance = 400 / maxClip; // The bigger the mag, the lower the chance, to avoid negev spam
+                var maxChance = Math.Clamp(400 / maxClip, 3, 25); // The bigger the mag, the lower the chance, to avoid negev spam
 
                 if (Warcraft.RollAbilityCheck(WarcraftPlayer.GetAbilityLevel(2), maxChance))
                 {
@@ -82,6 +82,7 @@ namespace WarcraftPlugin.Classes
             {
                 Server.NextFrame(() =>
                 {
+                    if (Player.GetWarcraftPlayer()?.GetClass() != this) return;
                     if (!TryGetAlivePawn(out var pawn)) return;
 
                     var healthBonus = WarcraftPlayer.GetAbilityLevel(1) * _battleHardenedHealthMultiplier;
@@ -104,9 +105,10 @@ namespace WarcraftPlugin.Classes
 
         private void PlayerHurtOther(EventPlayerHurtOther @event)
         {
+            if (Warcraft.SuppressesWeaponOnHitProcs) return;
             var attacker = @event.Attacker;
             var victim = @event.Userid;
-            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive()) return;
+            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive() || victim.AllyOf(Player) || victim.Handle == Player.Handle) return;
 
             var carnageLevel = WarcraftPlayer.GetAbilityLevel(0);
 
@@ -114,7 +116,7 @@ namespace WarcraftPlugin.Classes
             {
                 @event.AddBonusDamage(carnageLevel * 5, abilityName: GetAbility(0).DisplayName);
                 var victimPawn = victim.PlayerPawn?.Value;
-                if (victimPawn != null)
+                if (victimPawn != null && victimPawn.IsValid && victimPawn.AbsOrigin != null)
                 {
                     Warcraft.SpawnParticle(victimPawn.AbsOrigin.With(z: victimPawn.AbsOrigin.Z + 60), "particles/blood_impact/blood_impact_basic.vpcf");
                 }
@@ -123,7 +125,7 @@ namespace WarcraftPlugin.Classes
         }
     }
 
-    internal class ThrowingAxeEffect(CCSPlayerController owner, float duration) : WarcraftEffect(owner, duration)
+    internal class ThrowingAxeEffect(CCSPlayerController owner, float duration) : WarcraftEffect(owner, duration, onTickInterval: 0.05f)
     {
         private CHEGrenadeProjectile _throwingAxe;
         private bool _hasDetonated;
@@ -133,8 +135,7 @@ namespace WarcraftPlugin.Classes
 
         public override void OnStart()
         {
-            var pawn = Owner?.PlayerPawn?.Value;
-            if (pawn == null) { Destroy(); return; }
+            if (!TryGetAliveOwnerPawn(out var pawn)) { Destroy(); return; }
 
             _throwingAxe = Warcraft.CreateEntityByNameSafe<CHEGrenadeProjectile>("hegrenade_projectile");
             if (_throwingAxe == null) { Destroy(); return; }
@@ -145,9 +146,11 @@ namespace WarcraftPlugin.Classes
 
             _throwingAxe.Teleport(Owner.CalculatePositionInFront(10, 60), rotation, velocity);
             _throwingAxe.DispatchSpawn();
-            WarcraftPlugin.Instance.DebugSetModel("[Barbarian] ThrowingAxe", _throwingAxe, "models/cs_italy/props/barrel/italy_barrel_wood_1.vmdl");
-            _throwingAxe.SetModel("models/cs_italy/props/barrel/italy_barrel_wood_1.vmdl");
-            Schema.SetSchemaValue(_throwingAxe.Handle, "CBaseGrenade", "m_hThrower", Owner.PlayerPawn.Raw); //Fixes killfeed
+            _throwingAxe.SetModelTracked("models/cs_italy/props/barrel/italy_barrel_wood_1.vmdl", Owner);
+            if (Owner.PlayerPawn != null && Owner.PlayerPawn.IsValid)
+            {
+                Schema.SetSchemaValue(_throwingAxe.Handle, "CBaseGrenade", "m_hThrower", Owner.PlayerPawn.Raw); //Fixes killfeed
+            }
 
             _lastKnownOrigin = _throwingAxe.AbsOrigin.Clone();
 
@@ -172,7 +175,7 @@ namespace WarcraftPlugin.Classes
 
             _lastKnownOrigin = _throwingAxe.AbsOrigin.Clone();
 
-            if ((_throwingAxe?.HasEverHitEnemy ?? false) || HasTouchedWorld())
+            if (_throwingAxe.HasEverHitEnemy || HasTouchedWorld())
             {
                 TriggerExplosion();
                 Destroy();
@@ -181,7 +184,15 @@ namespace WarcraftPlugin.Classes
 
         public override void OnFinish()
         {
-            TriggerExplosion();
+            if (RemainingDuration <= 0f)
+            {
+                TriggerExplosion();
+                return;
+            }
+
+            var axe = _throwingAxe;
+            _throwingAxe = null;
+            axe?.RemoveIfValid();
         }
 
         private bool HasTouchedWorld()
@@ -189,30 +200,10 @@ namespace WarcraftPlugin.Classes
             if (_throwingAxe == null || !_throwingAxe.IsValid)
                 return false;
 
-            bool touched = false;
+            if ((_throwingAxe.Flags & (uint)PlayerFlags.FL_ONGROUND) != 0)
+                return true;
 
-            try
-            {
-                touched = Schema.GetSchemaValue<bool>(_throwingAxe.Handle, "CBaseGrenade", "m_bHasTouchedWorld");
-            }
-            catch { }
-
-            if (!touched)
-            {
-                try
-                {
-                    var flags = Schema.GetSchemaValue<int>(_throwingAxe.Handle, "CBaseEntity", "m_fFlags");
-                    touched = (flags & (int)PlayerFlags.FL_ONGROUND) != 0;
-                }
-                catch { }
-            }
-
-            if (!touched)
-            {
-                touched = _throwingAxe.AbsVelocity.Length() <= 40f;
-            }
-
-            return touched;
+            return _throwingAxe.AbsVelocity.Length() <= 40f;
         }
 
         private void TriggerExplosion()
@@ -230,23 +221,39 @@ namespace WarcraftPlugin.Classes
             {
                 origin = axe.AbsOrigin.Clone();
             }
-            origin ??= Owner?.PlayerPawn?.Value?.AbsOrigin.Clone() ?? new Vector();
 
             var attacker = Owner?.IsValid == true ? Owner : null;
+            if (origin == null && attacker != null)
+            {
+                origin = attacker.PlayerPawn?.Value?.AbsOrigin?.Clone();
+            }
+            origin ??= new Vector();
+
             if (attacker != null)
             {
                 // Spawn explosion particles and sound at the origin
                 Warcraft.SpawnParticle(origin, "particles/explosions_fx/explosion_hegrenade_brief.vpcf");
-                Warcraft.EmitSound(attacker, "BaseGrenade.Explode");
-
-                var victims = PlayerCache.GetPlayers().Where(p =>
-                    p.IsAlive() &&
-                    !p.AllyOf(attacker) &&
-                    p.PlayerPawn?.Value != null &&
-                    Distance(p.PlayerPawn.Value.AbsOrigin, origin) <= BarrelRadius).ToList();
-
-                foreach (var victim in victims)
+                if (axe != null && axe.IsValid)
                 {
+                    axe.EmitSound("BaseGrenade.Explode", volume: 0.7f);
+                }
+                else
+                {
+                    Warcraft.EmitSound(attacker, "BaseGrenade.Explode");
+                }
+
+                foreach (var victim in PlayerCache.GetPlayers())
+                {
+                    if (victim == null || !victim.IsAlive() || victim.AllyOf(attacker))
+                        continue;
+
+                    var victimPawn = victim.PlayerPawn?.Value;
+                    if (victimPawn == null || !victimPawn.IsValid)
+                        continue;
+
+                    if (Distance(victimPawn.AbsOrigin, origin) > BarrelRadius)
+                        continue;
+
                     victim.TakeDamage(BarrelDamage, attacker, KillFeedIcon.prop_exploding_barrel);
                     attacker.PrintToChat($" {ChatColors.Gold}[Barrel]{ChatColors.Default} {victim.GetRealPlayerName()} -{BarrelDamage} HP");
                     victim.PrintToChat($" {ChatColors.Red}[Barrel]{ChatColors.Default} -{BarrelDamage} HP");
@@ -275,7 +282,7 @@ namespace WarcraftPlugin.Classes
 
         public override void OnStart()
         {
-            if (!TryGetAliveOwnerPawn(out var pawn)) return;
+            if (!TryGetAliveOwnerPawn(out var pawn)) { Destroy(); return; }
             Owner.AdrenalineSurgeEffect(Duration);
             SetVelocityMultiplier(Owner, 1.3f);
             RefreshPlayerState(Owner);
@@ -286,17 +293,18 @@ namespace WarcraftPlugin.Classes
 
         public override void OnTick()
         {
-            if (!Owner.IsAlive()) return;
-
-            var pawn = Owner.PlayerPawn.Value;
-            if (pawn == null) return;
+            if (!TryGetAliveOwnerPawn(out var pawn)) return;
 
             //Refill ammo
             var activeWeapon = pawn.WeaponServices?.ActiveWeapon?.Value;
-            if (activeWeapon != null)
+            if (activeWeapon != null && activeWeapon.IsValid)
             {
                 var vdata = activeWeapon.GetVData<CBasePlayerWeaponVData>();
-                if (vdata != null) activeWeapon.Clip1 = vdata.MaxClip1;
+                if (vdata != null && vdata.MaxClip1 > 0 && activeWeapon.Clip1 < vdata.MaxClip1)
+                {
+                    activeWeapon.Clip1 = vdata.MaxClip1;
+                    Warcraft.SafeSetStateChanged(activeWeapon, "CBasePlayerWeapon", "m_iClip1");
+                }
             }
 
             //Regenerate health
@@ -309,8 +317,17 @@ namespace WarcraftPlugin.Classes
 
         public override void OnFinish()
         {
-            RemoveStateContributions(Owner);
-            RefreshPlayerState(Owner);
+            if (Owner?.IsValid == true)
+            {
+                RemoveStateContributions(Owner);
+                RefreshPlayerState(Owner);
+                var finishPawn = Owner.PlayerPawn?.Value;
+                if (finishPawn != null && finishPawn.IsValid)
+                {
+                    finishPawn.HealthShotBoostExpirationTime = 0f;
+                    Warcraft.SafeSetStateChanged(finishPawn, "CCSPlayerPawn", "m_flHealthShotBoostExpirationTime");
+                }
+            }
 
             if (!TryGetAliveOwnerPawn(out var pawn)) return;
             Owner.GetWarcraftPlayer()?.GetClass()?.SetDefaultAppearance();

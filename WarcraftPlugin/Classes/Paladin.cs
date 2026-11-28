@@ -17,6 +17,7 @@ namespace WarcraftPlugin.Classes
     {
         private bool _hasUsedDivineResurrection = false;
         private const double DivineResurrectionChance = 0.8;
+        internal bool HasUsedDivineResurrection => _hasUsedDivineResurrection;
 
         public override string DisplayName => "Paladin";
         public override Color DefaultColor => Color.Yellow;
@@ -26,7 +27,7 @@ namespace WarcraftPlugin.Classes
             new WarcraftAbility("Healing Aura", "Heal allies within 200/300/400/500/600 units for 1/2/3/4/5 HP every few seconds."),
             new WarcraftAbility("Holy Shield", "Gain an additional 20/40/60/80/100 armor."),
             new WarcraftAbility("Smite", "15/30/45/60/75% chance to strip enemy armor for 5/10/15/20/25 points."),
-            new WarcraftCooldownAbility("Divine Resurrection", "80% chance to instantly revive a fallen ally. Cooldown: 60s", 60f)
+            new WarcraftCooldownAbility("Divine Resurrection", "80% chance to instantly revive a fallen ally (once per round on success). Cooldown: 60s", 60f)
         ];
 
         public override List<IWarcraftAbility> Abilities => _abilities;
@@ -56,10 +57,19 @@ namespace WarcraftPlugin.Classes
 
             if (WarcraftPlayer.GetAbilityLevel(1) > 0)
             {
-                Player.GiveWeapon<CBasePlayerWeapon>("item_assaultsuit");
-                var armorBonus = WarcraftPlayer.GetAbilityLevel(1) * 20;
-                Player.SetArmor(100 + armorBonus);
-                Player.PrintToChat($" {ChatColors.Blue}+{armorBonus} armor {ChatColors.Gold}[{GetAbility(1).DisplayName}]");
+                Warcraft.NextFrameIfAlive(Player, (player, _) =>
+                {
+                    if (player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist)) return;
+                    var wcPlayer = player.GetWarcraftPlayer();
+                    if (wcPlayer?.GetClass() is not Paladin) return;
+                    var shieldLevel = wcPlayer.GetAbilityLevel(1);
+                    if (shieldLevel <= 0) return;
+
+                    player.GiveWeapon<CBasePlayerWeapon>("item_assaultsuit");
+                    var armorBonus = shieldLevel * 20;
+                    player.SetArmor(100 + armorBonus);
+                    player.PrintToChat($" {ChatColors.Blue}+{armorBonus} armor {ChatColors.Gold}[{GetAbility(1).DisplayName}]");
+                });
             }
         }
 
@@ -71,7 +81,7 @@ namespace WarcraftPlugin.Classes
 
             if (_hasUsedDivineResurrection)
             {
-                Player.PrintToChat($"{ChatColors.Red}Divine resurrection already used this round.{ChatColors.Default}");
+                Player.PrintToChat($" {Localizer["paladin.revive.used"]}");
                 return;
             }
 
@@ -82,7 +92,6 @@ namespace WarcraftPlugin.Classes
                 return;
             }
 
-            _hasUsedDivineResurrection = true;
             StartCooldown(3);
 
             if (!Warcraft.RollChance((float)(DivineResurrectionChance * 100)))
@@ -91,9 +100,9 @@ namespace WarcraftPlugin.Classes
                 return;
             }
 
-            if (!DivineResurrection(playerToRevive))
+            if (DivineResurrection(playerToRevive))
             {
-                _hasUsedDivineResurrection = false;
+                _hasUsedDivineResurrection = true;
             }
         }
 
@@ -124,13 +133,11 @@ namespace WarcraftPlugin.Classes
 
             Server.NextFrame(() =>
             {
-                if (playerToRevive.IsAlive() && Player.IsAlive())
+                if (playerToRevive.TryGetAlivePawn(out var targetPawn) && Player.TryGetAlivePawn(out var ownerPawn))
                 {
-                    var targetPawn = playerToRevive.PlayerPawn?.Value;
-                    var ownerPawn = Player.PlayerPawn?.Value;
-                    if (targetPawn != null && ownerPawn != null)
+                    if (TryResolveSafeRevivePosition(Player, ownerPawn, out var revivePos))
                     {
-                        targetPawn.Teleport(Player.CalculatePositionInFront(10, 60), ownerPawn.GetEyeAngles(), new Vector());
+                        targetPawn.Teleport(revivePos, ownerPawn.GetEyeAngles(), Vector.Zero);
                     }
                 }
             });
@@ -138,9 +145,45 @@ namespace WarcraftPlugin.Classes
             playerToRevive.PrintToChat(" " + Localizer["paladin.revive"]);
             foreach (var x in PlayerCache.GetPlayers())
             {
+                if (x == null || !x.IsValid) continue;
                 x.PrintToChat(" " + Localizer["paladin.revive.other", playerToRevive.GetRealPlayerName(), Player.GetRealPlayerName()]);
             }
 
+            return true;
+        }
+
+        internal static bool TryResolveSafeRevivePosition(CCSPlayerController caster, CCSPlayerPawn casterPawn, out Vector safePosition)
+        {
+            safePosition = null;
+            if (caster == null || !caster.IsValid || casterPawn == null || !casterPawn.IsValid || casterPawn.AbsOrigin == null)
+                return false;
+
+            var start = casterPawn.AbsOrigin.Clone().Add(z: 36f);
+            var candidate = caster.CalculatePositionInFront(50f, 5f);
+            var checkEnd = candidate.Clone().Add(z: 31f);
+
+            var trace = RayTracer.TraceLine(start, checkEnd, casterPawn);
+            if (trace.State != RayTracer.TraceState.Clear)
+                return false;
+
+            var groundTrace = RayTracer.TraceLine(checkEnd, candidate.Clone().Add(z: -64f), casterPawn);
+            if (groundTrace.State != RayTracer.TraceState.Hit || groundTrace.End == null)
+                return false;
+
+            var resolved = groundTrace.End.Clone().Add(z: 5f);
+            var midCenter = resolved.Clone().Add(z: 36f);
+            var headCheck = resolved.Clone().Add(z: 72f);
+
+            if (RayTracer.TraceLine(resolved, headCheck, casterPawn).State != RayTracer.TraceState.Clear ||
+                RayTracer.TraceLine(midCenter, midCenter.Clone().Add(x: 16f), casterPawn).State != RayTracer.TraceState.Clear ||
+                RayTracer.TraceLine(midCenter, midCenter.Clone().Add(x: -16f), casterPawn).State != RayTracer.TraceState.Clear ||
+                RayTracer.TraceLine(midCenter, midCenter.Clone().Add(y: 16f), casterPawn).State != RayTracer.TraceState.Clear ||
+                RayTracer.TraceLine(midCenter, midCenter.Clone().Add(y: -16f), casterPawn).State != RayTracer.TraceState.Clear)
+            {
+                return false;
+            }
+
+            safePosition = resolved;
             return true;
         }
 
@@ -149,9 +192,10 @@ namespace WarcraftPlugin.Classes
             var attacker = @event.Attacker;
             var victim = @event.Userid;
             if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive()) return;
+            if (victim.AllyOf(Player) || Warcraft.SuppressesWeaponOnHitProcs || @event.DmgHealth <= 0) return;
 
             var victimPawn = victim.PlayerPawn?.Value;
-            if (victimPawn == null) return;
+            if (victimPawn == null || !victimPawn.IsValid || victimPawn.AbsOrigin == null) return;
 
             //Smite
             if (victimPawn.ArmorValue > 0 && Warcraft.RollAbilityCheck(WarcraftPlayer.GetAbilityLevel(2), 75))
@@ -167,34 +211,35 @@ namespace WarcraftPlugin.Classes
             public override void OnStart() { }
             public override void OnTick()
             {
-                var currentAbilityLevel = Owner.GetWarcraftPlayer().GetAbilityLevel(0);
-                var auraSize = currentAbilityLevel * 100 + 100;
+                if (!TryGetAliveOwnerPawn(out var ownerPawn) || ownerPawn.AbsOrigin == null)
+                    return;
 
-                var ownerPawn = Owner?.PlayerPawn?.Value;
-                if (ownerPawn == null) return;
+                var wcPlayer = Owner.GetWarcraftPlayer();
+                if (wcPlayer == null)
+                    return;
 
-                var healingZone = Warcraft.CreateBoxAroundPoint(ownerPawn.AbsOrigin, auraSize, auraSize, auraSize);
-                //healingZone.Show(duration: 2); //Debug
-                //Find players within area
-                var playersToHeal = PlayerCache.GetPlayers()
-                    .Where(x =>
-                    {
-                        if (!x.AllyOf(Owner) || !x.PawnIsAlive || !Owner.IsValid) return false;
-                        var pawn = x.PlayerPawn?.Value;
-                        return pawn != null && healingZone.Contains(pawn.AbsOrigin.Clone().Add(z: 20));
-                    })
-                    .ToList();
+                var currentAbilityLevel = wcPlayer.GetAbilityLevel(0);
+                if (currentAbilityLevel <= 0)
+                    return;
 
-                if (playersToHeal.Any())
+                var auraRadius = currentAbilityLevel * 100f + 100f;
+                var auraRadiusSq = auraRadius * auraRadius;
+                var origin = ownerPawn.AbsOrigin;
+
+                foreach (var player in PlayerCache.GetPlayers())
                 {
-                    foreach (var player in playersToHeal)
+                    if (player == null || !player.IsValid || !player.IsAlive() || !player.AllyOf(Owner)) continue;
+                    var playerPawn = player.PlayerPawn?.Value;
+                    if (playerPawn == null || !playerPawn.IsValid || playerPawn.AbsOrigin == null || playerPawn.Health >= playerPawn.MaxHealth)
+                        continue;
+
+                    var dx = playerPawn.AbsOrigin.X - origin.X;
+                    var dy = playerPawn.AbsOrigin.Y - origin.Y;
+                    var dz = playerPawn.AbsOrigin.Z - origin.Z;
+                    if (dx * dx + dy * dy + dz * dz <= auraRadiusSq)
                     {
-                        var playerPawn = player.PlayerPawn?.Value;
-                        if (playerPawn != null && playerPawn.Health < playerPawn.MaxHealth)
-                        {
-                            player.Heal(currentAbilityLevel, healer: Owner);
-                            Warcraft.SpawnParticle(playerPawn.AbsOrigin.Clone().Add(z: 40), "particles/ui/ammohealthcenter/ui_hud_kill_burn_fire.vpcf", 1);
-                        }
+                        player.Heal(currentAbilityLevel, healer: Owner);
+                        Warcraft.SpawnParticle(playerPawn.AbsOrigin.Clone().Add(z: 40), "particles/ui/ammohealthcenter/ui_hud_kill_burn_fire.vpcf", 1);
                     }
                 }
             }

@@ -12,9 +12,9 @@ namespace WarcraftPlugin.Tests;
 public class RaceItemEffectFixTests
 {
     [Fact]
-    public void RuntimeAssemblyUsesVersion420()
+    public void RuntimeAssemblyUsesVersion431()
     {
-        Assert.Equal("4.2.0.0", typeof(global::WarcraftPlugin.WarcraftPlugin).Assembly.GetName().Version?.ToString());
+        Assert.Equal("4.3.1.0", typeof(global::WarcraftPlugin.WarcraftPlugin).Assembly.GetName().Version?.ToString());
     }
 
     [Fact]

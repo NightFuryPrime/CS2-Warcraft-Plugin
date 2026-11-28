@@ -127,6 +127,14 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
 {
     private bool _disposed;
 
+    protected bool IsDisposed => _disposed;
+
+    internal ulong CapturedSteamId { get; } = player?.IsValid == true ? player.SteamID : 0;
+    internal nint CapturedHandle { get; } = player?.IsValid == true ? player.Handle : nint.Zero;
+    internal ulong CapturedSessionKey { get; } = player?.IsValid == true
+        ? MenuManager.ResolveSessionKey(true, player.SteamID, player.Handle)
+        : 0;
+
     /// <summary>
     /// Gets or the player associated with this menu instance.
     /// </summary>
@@ -170,7 +178,7 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
     /// <summary>
     /// Gets a value indicating whether the menu has a next button.
     /// </summary>
-    protected virtual bool HasNextButton => Menu.ItemOptions.Count > MenuItemsPerPage && CurrentOffset + NumPerPage < Menu.ItemOptions.Count;
+    protected virtual bool HasNextButton => Menu.ItemOptions.Count > MenuItemsPerPage && CurrentOffset + MenuItemsPerPage < Menu.ItemOptions.Count;
 
     /// <summary>
     /// Gets a value indicating whether the menu has an exit button.
@@ -201,10 +209,40 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
     /// </summary>
     public void PrevPage()
     {
+        if (Page <= 0 || PrevPageOffsets.Count == 0)
+            return;
+
         Page--;
         CurrentOffset = PrevPageOffsets.Pop();
         Display();
     }
+
+    /// <summary>
+    /// Seeks deterministically to the specified absolute item index without rendering intermediate pages.
+    /// </summary>
+    public virtual void SeekToItem(int itemIndex)
+    {
+        Page = 0;
+        CurrentOffset = 0;
+        CurrentChoiceIndex = 0;
+        PrevPageOffsets.Clear();
+
+        if (Menu.ItemOptions.Count == 0)
+            return;
+
+        int clamped = Math.Clamp(itemIndex, 0, Menu.ItemOptions.Count - 1);
+        while (MenuItemsPerPage > 0 && CurrentOffset + MenuItemsPerPage <= clamped)
+        {
+            PrevPageOffsets.Push(CurrentOffset);
+            CurrentOffset += MenuItemsPerPage;
+            Page++;
+        }
+
+        CurrentChoiceIndex = ResolveChoiceIndexForItem(clamped);
+    }
+
+    protected virtual int ResolveChoiceIndexForItem(int absoluteItemIndex) =>
+        absoluteItemIndex - CurrentOffset;
 
     /// <summary>
     /// Resets the menu to its initial state.
@@ -238,20 +276,24 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
     /// <param name="key">The key that was pressed.</param>
     public virtual void OnKeyPress(CCSPlayerController player, int key)
     {
-        if (player.Handle != Player.Handle)
+        if (_disposed || player == null || !player.IsValid || Player == null || !Player.IsValid || player.Handle != Player.Handle)
             return;
 
         switch (key)
         {
-            case 8 when HasPrevButton:
+            case 8:
+                if (!HasPrevButton)
+                    return;
                 if (Page > 0) PrevPage();
                 else PrevSubMenu();
                 break;
-            case 9 when HasNextButton:
-                NextPage();
+            case 9:
+                if (HasNextButton)
+                    NextPage();
                 break;
-            case 0 when HasExitButton:
-                Close(true);
+            case 0:
+                if (HasExitButton)
+                    Close(true);
                 break;
             default:
                 HandleMenuItemSelection(key);
@@ -261,11 +303,17 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
 
     internal void HandleMenuItemSelection(int key)
     {
+        int visibleItems = Math.Min(MenuItemsPerPage, Menu.ItemOptions.Count - CurrentOffset);
+        if (key < 1 || key > visibleItems)
+            return;
+
         int menuItemIndex = CurrentOffset + key - 1;
-        if (menuItemIndex < 0 || menuItemIndex >= Menu.ItemOptions.Count) return;
+        if (menuItemIndex < 0 || menuItemIndex >= Menu.ItemOptions.Count)
+            return;
 
         ItemOption menuOption = Menu.ItemOptions[menuItemIndex];
-        if (menuOption.DisableOption != DisableOption.None) return;
+        if (menuOption.DisableOption != DisableOption.None)
+            return;
 
         HandleSelectAction(menuOption);
     }
@@ -273,6 +321,8 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
     internal void HandleSelectAction(ItemOption menuOption)
     {
         menuOption.OnSelect?.Invoke(Player, menuOption);
+        if (_disposed || Player == null || !Player.IsValid)
+            return;
 
         switch (menuOption.PostSelectAction)
         {
@@ -285,7 +335,7 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
 
     internal void RegisterOnKeyPress()
     {
-        if (Menu is WasdMenu)
+        if (Menu is WasdMenu || WasdMenuStateManager.HasGlobalKeyCommands(Menu.Plugin))
             return;
 
         for (int i = 0; i <= 9; i++)
@@ -298,7 +348,7 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
 
             void Func(CCSPlayerController? player, CommandInfo info)
             {
-                if (player != Player)
+                if (_disposed || player == null || !player.IsValid || Player == null || !Player.IsValid || player.Handle != Player.Handle)
                     return;
 
                 MenuManager.OnKeyPress(player, key);
@@ -308,28 +358,35 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
 
     private void DeregisterOnKeyPress()
     {
-        if (Menu is WasdMenu)
+        if (_keyCommands.Count == 0)
             return;
 
         foreach (KeyValuePair<string, CommandCallback> kvp in _keyCommands)
-            Menu.Plugin.RemoveCommand(kvp.Key, kvp.Value);
+            Menu?.Plugin?.RemoveCommand(kvp.Key, kvp.Value);
 
         _keyCommands.Clear();
     }
 
     internal void RegisterPlayerDisconnectEvent()
     {
+        if (Menu?.Plugin == null || WasdMenuStateManager.HasGlobalKeyCommands(Menu.Plugin))
+            return;
+
         Menu.Plugin.RegisterEventHandler<EventPlayerDisconnect>(OnPlayerDisconnect);
     }
 
     private void DeregisterPlayerDisconnectEvent()
     {
+        if (Menu?.Plugin == null || WasdMenuStateManager.HasGlobalKeyCommands(Menu.Plugin))
+            return;
+
         Menu.Plugin.DeregisterEventHandler<EventPlayerDisconnect>(OnPlayerDisconnect);
     }
 
     private HookResult OnPlayerDisconnect(EventPlayerDisconnect @event, GameEventInfo info)
     {
-        if (@event.Userid != Player)
+        var disconnected = @event.Userid;
+        if (disconnected == null || !disconnected.IsValid || disconnected.Handle != CapturedHandle)
             return HookResult.Continue;
 
         Close(false);
@@ -350,13 +407,13 @@ public abstract class BaseMenuInstance(CCSPlayerController player, IMenu menu) :
         if (_disposed)
             return;
 
+        _disposed = true;
+
         if (disposing)
         {
             DeregisterOnKeyPress();
             DeregisterPlayerDisconnectEvent();
-            MenuManager.DisposeActiveMenu(Player, this);
+            MenuManager.DisposeActiveMenu(CapturedSessionKey, this);
         }
-
-        _disposed = true;
     }
 }

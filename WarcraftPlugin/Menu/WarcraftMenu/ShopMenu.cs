@@ -13,15 +13,24 @@ internal static class ShopMenu
 {
     internal static void Show(WarcraftPlayer wcPlayer)
     {
+        if (wcPlayer?.Player == null || !wcPlayer.Player.IsValid)
+            return;
+
         var plugin = WarcraftPlugin.Instance;
+        if (plugin == null)
+            return;
+
         var builder = MenuBuilder.Create($"<font color='lightgrey' class='{FontSizes.FontSizeM}'>" + ShopItem.Localizer["menu.shop"] + "</font>", 4);
 
         builder.AddOptions(
-            Shop.Items.OrderBy(x => x.Price),
+            Shop.Items.Where(x => !x.IsDisabled).OrderBy(x => x.Price),
             item => $"<font color='{item.Color.ToHex()}' class='{FontSizes.FontSizeSm}'>{item.LocalizedName}</font><font class='{FontSizes.FontSizeSm}'> - </font><font color='lightgreen' class='{FontSizes.FontSizeSm}'>${item.Price}</font>",
             item => $"<font color='#D3D3D3' class='{FontSizes.FontSizeS}'>{item.LocalizedDescription}</font>",
             (player, option, itemPrototype) =>
             {
+                if (player == null || !player.IsValid)
+                    return;
+
                 var currentWcPlayer = player.GetWarcraftPlayer();
                 if (currentWcPlayer == null)
                 {
@@ -31,6 +40,16 @@ internal static class ShopMenu
                 }
 
                 var itemInstance = itemPrototype.Clone();
+
+                if (!itemInstance.CanPurchase(currentWcPlayer, out var failureMessage))
+                {
+                    player.PlayLocalSound("sounds/ui/menu_invalid.vsnd");
+                    if (!string.IsNullOrWhiteSpace(failureMessage))
+                    {
+                        player.PrintToChat($" {ChatColors.Red}{failureMessage}");
+                    }
+                    return;
+                }
 
                 if (!itemInstance.IsInstant)
                 {
@@ -114,14 +133,21 @@ internal static class ShopMenu
 
     private static void Refund(CCSPlayerController player, int amount, bool charged)
     {
-        if (!charged || amount <= 0)
+        if (!charged || amount <= 0 || player == null || !player.IsValid)
             return;
 
-        var moneyServices = player.InGameMoneyServices;
-        if (moneyServices == null)
-            return;
+        try
+        {
+            var moneyServices = player.InGameMoneyServices;
+            if (moneyServices == null)
+                return;
 
-        moneyServices.Account += amount;
-        Utilities.SetStateChanged(player, "CCSPlayerController", "m_pInGameMoneyServices");
+            moneyServices.Account += amount;
+            Utilities.SetStateChanged(player, "CCSPlayerController", "m_pInGameMoneyServices");
+        }
+        catch
+        {
+            // ignore refund failures on invalid native state
+        }
     }
 }

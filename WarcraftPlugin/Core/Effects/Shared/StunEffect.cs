@@ -12,7 +12,7 @@ namespace WarcraftPlugin.Core.Effects.Shared
         /// <param name="duration">How long the stun should last in seconds.</param>
         public static void Stun(this CCSPlayerController player, float duration, CCSPlayerController attacker = null, string abilityName = null)
         {
-            if (!player.IsAlive()) return;
+            if (duration <= 0f || !player.IsAlive()) return;
 
             new StunEffect(player, attacker, abilityName, duration).Start();
         }
@@ -44,7 +44,10 @@ namespace WarcraftPlugin.Core.Effects.Shared
             if (!string.IsNullOrEmpty(_abilityName))
             {
                 Owner.PrintToChat($" {Localizer["effect.stun.stunnedby", _abilityName]}");
-                _attacker?.PrintToChat($" {Localizer["effect.stun.stunowner", _abilityName, Owner.GetRealPlayerName()]}");
+                if (_attacker?.IsValid == true)
+                {
+                    _attacker.PrintToChat($" {Localizer["effect.stun.stunowner", _abilityName, Owner.GetRealPlayerName()]}");
+                }
             }
         }
 
@@ -52,8 +55,11 @@ namespace WarcraftPlugin.Core.Effects.Shared
 
         public override void OnFinish()
         {
-            RemoveStateContributions(Owner, "stun");
-            RefreshPlayerState(Owner);
+            if (Owner?.IsValid == true)
+            {
+                RemoveStateContributions(Owner, "stun");
+                RefreshPlayerState(Owner);
+            }
             _particle.RemoveIfValid();
         }
     }

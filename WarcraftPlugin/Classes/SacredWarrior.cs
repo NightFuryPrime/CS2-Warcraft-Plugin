@@ -9,6 +9,7 @@ using WarcraftPlugin.Core;
 using WarcraftPlugin.Core.Effects;
 using WarcraftPlugin.Events.ExtendedEvents;
 using WarcraftPlugin.Helpers;
+using WarcraftPlugin.Diagnostics;
 using WarcraftPlugin.Models;
 
 namespace WarcraftPlugin.Classes
@@ -28,7 +29,7 @@ namespace WarcraftPlugin.Classes
         [
             new WarcraftAbility("Inner Vitality", "Passively recover 1/2/3/4/5 HP. When below 40% you heal twice as fast"),
             new WarcraftAbility("Burning Spear", "Lose 5% max HP, but set enemies ablaze. Deals 1/2/3/4/5 DPS for 3 seconds. Stacks 3 times"),
-            new WarcraftAbility("Berserkers Blood", "Gain 1/2/3/4% move speed for each 7 percent of your health missing"),
+            new WarcraftAbility("Berserkers Blood", "Gain 1/2/3/4/5% move speed for each 7 percent of your health missing"),
             new WarcraftCooldownAbility("Life Break", "Damage yourself (20% of max HP) to deal a great amount of damage (40% of victim's max HP)", 40f)
         ];
 
@@ -55,6 +56,11 @@ namespace WarcraftPlugin.Classes
         {
             RunWhenPawnReady(() =>
             {
+                if (!Player.IsValid || !Player.IsAlive() || Player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist))
+                    return;
+                if (Player.GetWarcraftPlayer()?.GetClass() != this)
+                    return;
+
                 var vitality = WarcraftPlayer.GetAbilityLevel(0);
                 if (vitality > 0)
                 {
@@ -73,31 +79,48 @@ namespace WarcraftPlugin.Classes
 
         private void PlayerHurtOther(EventPlayerHurtOther @event)
         {
+            if (Warcraft.SuppressesWeaponOnHitProcs || Warcraft.ActiveScriptedDamageKind != null) return;
+            if (@event.Weapon is "hegrenade" or "molotov" or "incgrenade" or "inferno") return;
+
             var attacker = @event.Attacker;
             var victim = @event.Userid;
-            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive() || victim.AllyOf(Player)) return;
+            if (attacker == null || attacker.UserId != Player.UserId || victim == null || !victim.IsAlive() || victim.AllyOf(Player) || victim.Handle == Player.Handle) return;
+            if (@event.DmgHealth <= 0) return;
 
             var level = WarcraftPlayer.GetAbilityLevel(1);
             if (level > 0)
             {
-                var effects = WarcraftPlugin.Instance.EffectManager.GetEffectsByType<BurningSpearEffect>()
-                    .Where(x => x.Victim.Handle == victim.Handle && x.Owner.Handle == Player.Handle)
-                    .ToList();
+                var allEffects = WarcraftPlugin.Instance.EffectManager.GetEffects();
+                int activeCount = 0;
+                BurningSpearEffect oldest = null;
 
-                if (effects.Count >= 3)
+                for (int i = 0; i < allEffects.Count; i++)
                 {
-                    var oldest = effects.OrderBy(e => e.RemainingDuration).First();
-                    oldest.Destroy();
-                    effects.Remove(oldest);
+                    if (allEffects[i] is BurningSpearEffect spear &&
+                        !spear.IsRemoved &&
+                        spear.Victim?.Handle == victim.Handle &&
+                        spear.Owner?.Handle == Player.Handle)
+                    {
+                        activeCount++;
+                        if (oldest == null || spear.RemainingDuration < oldest.RemainingDuration)
+                        {
+                            oldest = spear;
+                        }
+                    }
                 }
 
-                new BurningSpearEffect(Player, victim, 3f, level, effects.Count + 1).Start();
-
-                var pawn = Player.PlayerPawn?.Value;
-                if (pawn != null)
+                if (activeCount >= 3 && oldest != null)
                 {
-                    var burnCost = (int)(pawn.MaxHealth * 0.05f);
-                    Player.TakeDamage(burnCost, Player, KillFeedIcon.inferno);
+                    oldest.Destroy();
+                    activeCount--;
+                }
+
+                new BurningSpearEffect(Player, victim, 3f, level, activeCount + 1).Start();
+
+                if (TryGetAlivePawn(out var pawn) && pawn.Health > 1)
+                {
+                    var burnCost = Math.Max(1, (int)(pawn.MaxHealth * 0.05f));
+                    Player.SetHp(Math.Max(1, pawn.Health - burnCost));
                 }
             }
         }
@@ -105,12 +128,14 @@ namespace WarcraftPlugin.Classes
         private void Ultimate()
         {
             if (WarcraftPlayer.GetAbilityLevel(3) < 1 || !IsAbilityReady(3)) return;
+            using var debug = DebugTrace.Begin(Player, this);
 
             var trace = Player.RayTrace();
             var target = trace == null ? null : FindTargetNearTrace(trace);
             target ??= FindTargetInAimCone();
             if (target == null)
             {
+                debug.Log(DebugCategory.Abilities, "sacred_warrior.life_break", "rejected", "no_target", new(Ability: 3));
                 Player.PrintToChat($" {Localizer["effect.no.target", GetAbility(3).DisplayName]}");
                 return;
             }
@@ -123,33 +148,53 @@ namespace WarcraftPlugin.Classes
 
             if (pawn.Health <= selfDamage)
             {
+                debug.Log(DebugCategory.Abilities, "sacred_warrior.life_break", "rejected", "insufficient_health", new(Ability: 3));
                 Player.PrintToChat($" {Localizer["sacred_warrior.lifebreak.nohp"]}");
                 return;
             }
 
             var targetHealthBefore = targetPawn.Health;
-            var playerHealthBefore = pawn.Health;
 
             targetPlayer.TakeDamage(damage, Player, KillFeedIcon.inferno);
-            Player.SetHp(pawn.Health - selfDamage);
+            var targetHealthAfter = targetPawn.IsValid ? Math.Max(0, targetPawn.Health) : 0;
+            var dealt = Math.Max(0, targetHealthBefore - targetHealthAfter);
+            if (debug.Includes(DebugCategory.Abilities))
+                debug.Log(DebugCategory.Abilities, "sacred_warrior.life_break", dealt > 0 ? "applied" : "returned",
+                    dealt > 0 ? "target_health_changed" : "no_observed_damage",
+                    new(Ability: 3, Target: targetPlayer.IsValid ? (int)targetPlayer.Index : null,
+                        Before: targetHealthBefore, After: targetHealthAfter));
+            var self = 0;
+            if (TryGetAlivePawn(out var currentPawn))
+            {
+                var nextHp = Math.Max(1, currentPawn.Health - selfDamage);
+                self = Math.Max(0, currentPawn.Health - nextHp);
+                Player.SetHp(nextHp);
+            }
 
-            var dealt = Math.Min(damage, targetHealthBefore);
-            var self = Math.Min(selfDamage, playerHealthBefore);
-
-            Warcraft.DrawLaserBetween(Player.EyePosition(-10), targetPlayer.EyePosition(-10), Color.DarkOrange);
-            Warcraft.SpawnParticle(targetPawn.AbsOrigin, "particles/explosions_fx/explosion_hegrenade.vpcf", 1);
-            Warcraft.SpawnParticle(pawn.AbsOrigin, "particles/inferno_fx/firework_crate_ground_low_02.vpcf", 1);
+            if (TryGetAlivePawn(out var updatedPawn))
+            {
+                Warcraft.SpawnParticle(updatedPawn.AbsOrigin, "particles/inferno_fx/firework_crate_ground_low_02.vpcf", 1);
+                if (targetPlayer.TryGetAlivePawn(out var updatedTargetPawn))
+                {
+                    Warcraft.DrawLaserBetween(Player.EyePosition(-10), targetPlayer.EyePosition(-10), Color.DarkOrange);
+                    Warcraft.SpawnParticle(updatedTargetPawn.AbsOrigin, "particles/explosions_fx/explosion_hegrenade.vpcf", 1);
+                }
+            }
             Player.PrintToChat($" {ChatColors.Green}Life Break dealt {dealt} damage and cost {self} HP.");
-            targetPlayer.PrintToChat($" {ChatColors.Red}Life Break hit you for {dealt} damage.");
+            if (dealt > 0 && targetPlayer.IsValid)
+                targetPlayer.PrintToChat($" {ChatColors.Red}Life Break hit you for {dealt} damage.");
             StartCooldown(3);
         }
 
         private LifeBreakTarget FindTargetNearTrace(Vector trace)
         {
+            if (!TryGetAlivePawn(out var ownerPawn) || ownerPawn.AbsOrigin == null)
+                return null;
+
             return PlayerCache.GetPlayers()
-                .Where(p => p.PawnIsAlive && !p.AllyOf(Player))
+                .Where(p => p != null && p.IsValid && p.IsAlive() && !p.AllyOf(Player) && !WarcraftInvisibilityManager.IsInvisible(p))
                 .Select(p => new { Player = p, Pawn = p.PlayerPawn?.Value })
-                .Where(x => x.Pawn != null && x.Pawn.IsValid)
+                .Where(x => x.Pawn != null && x.Pawn.IsValid && x.Pawn.AbsOrigin != null && Warcraft.Distance(ownerPawn.AbsOrigin, x.Pawn.AbsOrigin) <= 1200f)
                 .OrderBy(x => Warcraft.Distance(x.Pawn.AbsOrigin, trace))
                 .FirstOrDefault(x => x.Pawn.CollisionBox().Contains(trace) ||
                                      Warcraft.Distance(x.Pawn.AbsOrigin, trace) <= 50) is { } target
@@ -165,25 +210,43 @@ namespace WarcraftPlugin.Classes
             var eye = Player.EyePosition();
             var forward = Warcraft.GetForwardVector(pawn.GetEyeAngles());
 
-            return PlayerCache.GetPlayers()
-                .Where(p => p.PawnIsAlive && !p.AllyOf(Player))
-                .Select(p => new { Player = p, Pawn = p.PlayerPawn?.Value })
-                .Where(x => x.Pawn != null && x.Pawn.IsValid)
-                .Select(x =>
+            LifeBreakTarget bestTarget = null;
+            float bestDot = -1f;
+            float bestDistance = float.MaxValue;
+
+            foreach (var candidate in PlayerCache.GetPlayers())
+            {
+                if (candidate == null || !candidate.IsAlive() || candidate.AllyOf(Player) || WarcraftInvisibilityManager.IsInvisible(candidate))
+                    continue;
+
+                var candidatePawn = candidate.PlayerPawn?.Value;
+                if (candidatePawn == null || !candidatePawn.IsValid)
+                    continue;
+
+                var targetEye = candidatePawn.EyePosition();
+                var dx = targetEye.X - eye.X;
+                var dy = targetEye.Y - eye.Y;
+                var dz = targetEye.Z - eye.Z;
+                var distance = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+                if (distance <= 0f || distance > 1000f)
+                    continue;
+
+                var dot = ((dx / distance) * forward.X) + ((dy / distance) * forward.Y) + ((dz / distance) * forward.Z);
+                if (dot < 0.92f)
+                    continue;
+
+                if (!RayTracer.TraceLine(eye, targetEye, ignoreEntity: pawn).Reaches(candidatePawn.Handle))
+                    continue;
+
+                if (dot > bestDot || (Math.Abs(dot - bestDot) < 0.001f && distance < bestDistance))
                 {
-                    var target = x.Pawn.EyePosition();
-                    var dx = target.X - eye.X;
-                    var dy = target.Y - eye.Y;
-                    var dz = target.Z - eye.Z;
-                    var distance = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
-                    var dot = distance <= 0 ? -1f : ((dx / distance) * forward.X) + ((dy / distance) * forward.Y) + ((dz / distance) * forward.Z);
-                    return new { x.Player, x.Pawn, Distance = distance, Dot = dot };
-                })
-                .Where(x => x.Distance <= 1000f && x.Dot >= 0.92f)
-                .OrderByDescending(x => x.Dot)
-                .ThenBy(x => x.Distance)
-                .Select(x => new LifeBreakTarget { Player = x.Player, Pawn = x.Pawn })
-                .FirstOrDefault();
+                    bestDot = dot;
+                    bestDistance = distance;
+                    bestTarget = new LifeBreakTarget { Player = candidate, Pawn = candidatePawn };
+                }
+            }
+
+            return bestTarget;
         }
     }
 
@@ -193,9 +256,7 @@ namespace WarcraftPlugin.Classes
         public override void OnStart() { }
         public override void OnTick()
         {
-            if (!Owner.IsAlive()) return;
-            var pawn = Owner.PlayerPawn?.Value;
-            if (pawn == null) return;
+            if (!TryGetAliveOwnerPawn(out var pawn)) return;
 
             int heal = abilityLevel;
             if (pawn.Health < pawn.MaxHealth * 0.4f) heal *= 2;
@@ -220,11 +281,12 @@ namespace WarcraftPlugin.Classes
         {
             if (Victim.IsAlive())
             {
-                Owner.PrintToChat($" {Localizer["sacred_warrior.burningspear", Victim.GetRealPlayerName()]}");
-                Victim.PrintToChat($" {Localizer["sacred_warrior.burningspear.victim", Owner.GetRealPlayerName()]}");
+                if (Owner?.IsValid == true)
+                    Owner.PrintToChat($" {Localizer["sacred_warrior.burningspear", Victim.GetRealPlayerName()]}");
+                Victim.PrintToChat($" {Localizer["sacred_warrior.burningspear.victim", Owner?.IsValid == true ? Owner.GetRealPlayerName() : "Sacred Warrior"]}");
 
                 var victimPawn = Victim.PlayerPawn?.Value;
-                if (victimPawn != null)
+                if (victimPawn != null && victimPawn.IsValid)
                 {
                     _particle = Warcraft.SpawnParticle(victimPawn.AbsOrigin, "particles/burning_fx/barrel_burning_engine_fire_static.vpcf", Duration);
                     _particle?.SetParent(victimPawn);
@@ -233,21 +295,31 @@ namespace WarcraftPlugin.Classes
         }
         public override void OnTick()
         {
-            if (!Victim.IsAlive()) { Destroy(); return; }
+            if (Victim == null || !Victim.IsAlive()) { Destroy(); return; }
+            var victimPawn = Victim.PlayerPawn?.Value;
+            if (victimPawn == null || !victimPawn.IsValid) { Destroy(); return; }
 
-            var abilityName = Owner.GetWarcraftPlayer().GetClass().GetAbility(1).DisplayName;
-            Victim.TakeDamage(_tickDamage, Owner, KillFeedIcon.inferno, abilityName: abilityName);
-            _totalDamage += _tickDamage;
-            var victimName = Victim.GetRealPlayerName();
-            Owner.PrintToChat($" {ChatColors.Gold}[Burning Spear]{ChatColors.Default} {victimName} (Stack {_stackNumber}) -{_tickDamage} HP");
-            Victim.PrintToChat($" {ChatColors.Red}[Burning Spear]{ChatColors.Default} -{_tickDamage} HP (Stack {_stackNumber})");
+            var hpBefore = victimPawn.Health;
+            Victim.TakeDamage(_tickDamage, Owner, KillFeedIcon.inferno, abilityName: null, damageKind: DamageKind.DamageOverTime);
+            var hpAfter = victimPawn.IsValid ? Math.Max(0, victimPawn.Health) : 0;
+            var applied = Math.Max(0, hpBefore - hpAfter);
+            _totalDamage += applied;
+            if (applied > 0 && Owner?.IsValid == true)
+            {
+                var victimName = Victim.IsValid ? Victim.GetRealPlayerName() : "target";
+                Owner.PrintToChat($" {ChatColors.Gold}[Burning Spear]{ChatColors.Default} {victimName} (Stack {_stackNumber}) -{applied} HP");
+            }
+            if (applied > 0 && Victim.IsValid)
+            {
+                Victim.PrintToChat($" {ChatColors.Red}[Burning Spear]{ChatColors.Default} -{applied} HP (Stack {_stackNumber})");
+            }
         }
         public override void OnFinish()
         {
             _particle.RemoveIfValid();
             if (_totalDamage > 0 && Owner?.IsValid == true)
             {
-                var victimName = Victim?.GetRealPlayerName() ?? "target";
+                var victimName = Victim?.IsValid == true ? Victim.GetRealPlayerName() : "target";
                 Owner.PrintToChat($" {ChatColors.Gold}[Burning Spear]{ChatColors.Default} {victimName} took {_totalDamage} damage.");
             }
         }
@@ -255,21 +327,30 @@ namespace WarcraftPlugin.Classes
 
     internal class BerserkersBloodEffect(CCSPlayerController owner, int level) : WarcraftEffect(owner, destroyOnDeath: true, onTickInterval: 0.5f)
     {
+        private float _lastAppliedSpeed = -1f;
+
         public override void OnStart() { }
         public override void OnTick()
         {
-            if (!TryGetAliveOwnerPawn(out var pawn)) return;
+            if (!TryGetAliveOwnerPawn(out var pawn) || pawn.MaxHealth <= 0) return;
 
-            float missing = (pawn.MaxHealth - pawn.Health) / (float)pawn.MaxHealth;
+            float missing = Math.Clamp((pawn.MaxHealth - pawn.Health) / (float)pawn.MaxHealth, 0f, 1f);
             float stacks = missing / 0.07f;
             float speed = 1f + level * 0.01f * stacks;
+            if (MathF.Abs(speed - _lastAppliedSpeed) < 0.005f)
+                return;
+
+            _lastAppliedSpeed = speed;
             SetVelocityMultiplier(Owner, speed, "berserk");
             RefreshPlayerState(Owner);
         }
         public override void OnFinish()
         {
-            RemoveStateContributions(Owner, "berserk");
-            RefreshPlayerState(Owner);
+            if (Owner?.IsValid == true)
+            {
+                RemoveStateContributions(Owner, "berserk");
+                RefreshPlayerState(Owner);
+            }
         }
     }
 }

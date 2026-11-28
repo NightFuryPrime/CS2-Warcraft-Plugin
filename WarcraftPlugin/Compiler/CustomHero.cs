@@ -15,6 +15,11 @@ namespace WarcraftPlugin.Compiler
     {
         internal static Assembly CompileAndLoadAssemblies(string[] heroFiles)
         {
+            if (heroFiles == null || heroFiles.Length == 0)
+                return null;
+
+            UnloadAssembly();
+
             // Parse the C# code into syntax trees
             var syntaxTrees = new List<SyntaxTree>();
             foreach (var heroFile in heroFiles)
@@ -30,106 +35,133 @@ namespace WarcraftPlugin.Compiler
                 }
             }
 
-            // Add all shared core references
-            var references = new List<MetadataReference>();
-            references.AddRange(Directory.GetFiles(Path.GetDirectoryName(typeof(object).Assembly.Location), "*.dll")
-                .Where(dll =>
-                {
-                    try
-                    {
-                        // Attempt to load the assembly and check if it's a valid managed assembly
-                        var assembly = Assembly.LoadFrom(dll);
-                        return true; // It's a managed assembly
-                    }
-                    catch
-                    {
-                        return false; // It's a native assembly (non-managed)
-                    }
-                })
-                .Select(dll => MetadataReference.CreateFromFile(dll))
-                .ToList());
+            if (syntaxTrees.Count == 0)
+                return null;
 
-            // Add all loaded assemblies
-            foreach (Assembly loadedAssembly in AppDomain.CurrentDomain.GetAssemblies())
+            // Add shared core + loaded assembly references once without duplicates or leaked metadata handles.
+            var references = new List<MetadataReference>();
+            var seenLocations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var disposableMetadata = new List<IDisposable>();
+
+            try
             {
-                if (!string.IsNullOrEmpty(loadedAssembly.Location))
+                var coreDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+                if (!string.IsNullOrEmpty(coreDir) && Directory.Exists(coreDir))
                 {
-                    // Adding references with location
-                    references.Add(MetadataReference.CreateFromFile(loadedAssembly.Location));
-                }
-                else
-                {
-                    unsafe
+                    foreach (var dll in Directory.GetFiles(coreDir, "*.dll"))
                     {
-                        if (loadedAssembly.TryGetRawMetadata(out byte* blob, out int length))
+                        if (!seenLocations.Add(dll))
+                            continue;
+
+                        try
                         {
-                            // Add in-memory references
-                            var moduleMetadata = ModuleMetadata.CreateFromMetadata((nint)blob, length);
-                            var assemblyMetadata = AssemblyMetadata.Create(moduleMetadata);
-                            var metadataReference = assemblyMetadata.GetReference();
-                            references.Add(metadataReference);
+                            using var peStream = new FileStream(dll, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                            using var peReader = new System.Reflection.PortableExecutable.PEReader(peStream);
+                            if (peReader.HasMetadata)
+                            {
+                                seenNames.Add(Path.GetFileNameWithoutExtension(dll));
+                                references.Add(MetadataReference.CreateFromFile(dll));
+                            }
+                        }
+                        catch
+                        {
+                            // Skip non-PE or inaccessible native binaries.
                         }
                     }
                 }
-            }
 
-            // Compilation options
-            var compilationOptions = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
-               .WithGeneralDiagnosticOption(ReportDiagnostic.Suppress);
-
-            // Create the compilation
-            var compilation = CSharpCompilation.Create(
-                $"W3CustomHeroes-{Guid.NewGuid()}",
-                syntaxTrees: syntaxTrees,
-                references: references,
-                options: compilationOptions);
-
-            // Emit the assembly to a memory stream
-            using var memoryStream = new MemoryStream();
-            EmitResult result = compilation.Emit(memoryStream);
-
-            if (!result.Success)
-            {
-                foreach (var diagnostic in result.Diagnostics)
+                // Always include current plugin assembly first.
+                var pluginAsm = typeof(CustomHero).Assembly;
+                if (!string.IsNullOrEmpty(pluginAsm.Location) && seenLocations.Add(pluginAsm.Location))
                 {
-                    // Check if the diagnostic is associated with source code
-                    if (diagnostic.Location.IsInSource)
+                    seenNames.Add(pluginAsm.GetName().Name ?? string.Empty);
+                    references.Add(MetadataReference.CreateFromFile(pluginAsm.Location));
+                }
+
+                foreach (Assembly loadedAssembly in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    var asmName = loadedAssembly.GetName().Name;
+                    if (!string.IsNullOrEmpty(asmName) && asmName.Contains("W3CustomHeroes", StringComparison.Ordinal))
+                        continue;
+
+                    if (!string.IsNullOrEmpty(loadedAssembly.Location))
                     {
-                        var lineSpan = diagnostic.Location.GetLineSpan();
-                        var fileName = lineSpan.Path; // This is the file name (or path) associated with the error.
-                        Console.WriteLine($"{fileName}({lineSpan.StartLinePosition.Line + 1},{lineSpan.StartLinePosition.Character + 1}):");
-                        Console.WriteLine($"{diagnostic.GetMessage()}");
-                        Console.WriteLine();
+                        if (seenLocations.Add(loadedAssembly.Location) && (string.IsNullOrEmpty(asmName) || seenNames.Add(asmName)))
+                            references.Add(MetadataReference.CreateFromFile(loadedAssembly.Location));
                     }
-                    else
+                    else if (string.IsNullOrEmpty(asmName) || seenNames.Add(asmName))
                     {
-                        // For diagnostics without a source location, just output the message.
-                        Console.WriteLine(diagnostic.GetMessage());
+                        unsafe
+                        {
+                            if (loadedAssembly.TryGetRawMetadata(out byte* blob, out int length))
+                            {
+                                var moduleMetadata = ModuleMetadata.CreateFromMetadata((nint)blob, length);
+                                var assemblyMetadata = AssemblyMetadata.Create(moduleMetadata);
+                                disposableMetadata.Add(assemblyMetadata);
+                                disposableMetadata.Add(moduleMetadata);
+                                references.Add(assemblyMetadata.GetReference());
+                            }
+                        }
                     }
                 }
+
+                var compilationOptions = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+                   .WithGeneralDiagnosticOption(ReportDiagnostic.Suppress);
+
+                var compilation = CSharpCompilation.Create(
+                    $"W3CustomHeroes-{Guid.NewGuid()}",
+                    syntaxTrees: syntaxTrees,
+                    references: references,
+                    options: compilationOptions);
+
+                using var memoryStream = new MemoryStream();
+                EmitResult result = compilation.Emit(memoryStream);
+
+                if (!result.Success)
+                {
+                    foreach (var diagnostic in result.Diagnostics)
+                    {
+                        if (diagnostic.Location.IsInSource)
+                        {
+                            var lineSpan = diagnostic.Location.GetLineSpan();
+                            var fileName = lineSpan.Path;
+                            Console.WriteLine($"{fileName}({lineSpan.StartLinePosition.Line + 1},{lineSpan.StartLinePosition.Character + 1}):");
+                            Console.WriteLine($"{diagnostic.GetMessage()}");
+                            Console.WriteLine();
+                        }
+                        else
+                        {
+                            Console.WriteLine(diagnostic.GetMessage());
+                        }
+                    }
+                    return null;
+                }
+
+                Console.WriteLine("Loading custom heroes...");
+                memoryStream.Seek(0, SeekOrigin.Begin);
+                var customLoadContext = new CustomLoadContext();
+                return customLoadContext.LoadFromStream(memoryStream);
             }
-
-            Console.WriteLine("Loading custom heroes...");
-            memoryStream.Seek(0, SeekOrigin.Begin);
-            var customLoadContext = new CustomLoadContext();
-            var assembly = customLoadContext.LoadFromStream(memoryStream);
-
-            //Debug info
-            //var allTypes = assembly.GetTypes();
-            //foreach (var type in allTypes)
-            //{
-            //    Console.WriteLine($"Type: {type.FullName}, Namespace: {type.Namespace}, IsClass: {type.IsClass}, IsAbstract: {type.IsAbstract}, IsAssignableFrom: {typeof(WarcraftClass).IsAssignableFrom(type)}");
-            //}
-            return assembly;
+            finally
+            {
+                foreach (var disposable in disposableMetadata)
+                {
+                    disposable.Dispose();
+                }
+            }
         }
 
         internal static void UnloadAssembly()
         {
-            var previousAssembly = AppDomain.CurrentDomain.GetAssemblies()
-                .FirstOrDefault(a => a.GetName().Name.Contains("W3CustomHeroes"));
-
-            if (previousAssembly != null)
-                AssemblyLoadContext.GetLoadContext(previousAssembly)?.Unload();
+            foreach (var previousAssembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var name = previousAssembly.GetName().Name;
+                if (name != null && name.Contains("W3CustomHeroes", StringComparison.Ordinal))
+                {
+                    AssemblyLoadContext.GetLoadContext(previousAssembly)?.Unload();
+                }
+            }
         }
 
         internal class CustomLoadContext : AssemblyLoadContext
@@ -138,11 +170,9 @@ namespace WarcraftPlugin.Compiler
 
             protected override Assembly Load(AssemblyName assemblyName)
             {
-                //Console.WriteLine($"Loading {assemblyName.Name}");
-                if (assemblyName.Name == "WarcraftPlugin")
+                if (string.Equals(assemblyName.Name, "WarcraftPlugin", StringComparison.Ordinal))
                 {
-                    //Ensure the latest version of the assembly is loaded
-                    return AppDomain.CurrentDomain.GetAssemblies().Reverse().FirstOrDefault(a => a.GetName().Name == assemblyName.Name);
+                    return typeof(CustomHero).Assembly;
                 }
                 return AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == assemblyName.Name);
             }

@@ -17,6 +17,7 @@ namespace WarcraftPlugin.Classes
     {
         private readonly int _stoneSkinArmorMultiplier = 20;
         private BuildEffect _buildEffect;
+        private float _nextPickaxeTime;
 
         public override string DisplayName => "Dwarf Engineer";
 
@@ -50,22 +51,38 @@ namespace WarcraftPlugin.Classes
                 .Bind(3, Ultimate);
         }
 
+        public override void OnPlayerDisconnected()
+        {
+            _buildEffect?.Destroy();
+            _buildEffect = null;
+        }
+
+        public override void PlayerChangingToAnotherRace()
+        {
+            _buildEffect?.Destroy();
+            _buildEffect = null;
+            base.PlayerChangingToAnotherRace();
+        }
+
         private void PlayerItemEquip(EventItemEquip equip)
         {
             if (Player == null || !Player.TryGetActiveWeapon(out var activeWeapon))
             {
                 _buildEffect?.Destroy();
+                _buildEffect = null;
                 return;
             }
 
             if (activeWeapon.GetCustomNameSafe() == Localizer["dwarf_engineer.buildtool"])
             {
+                _buildEffect?.Destroy();
                 _buildEffect = new BuildEffect(Player);
                 _buildEffect.Start();
             }
             else
             {
                 _buildEffect?.Destroy();
+                _buildEffect = null;
             }
         }
 
@@ -81,7 +98,7 @@ namespace WarcraftPlugin.Classes
 
             // Mining: chance to find grenades when stabbing surfaces
             if (WarcraftPlayer.GetAbilityLevel(1) > 0 &&
-                activeWeapon.DesignerName.Equals("weapon_knife", StringComparison.OrdinalIgnoreCase))
+                WeaponTypes.IsKnife(activeWeapon.DesignerName))
             {
                 Pickaxe();
             }
@@ -97,6 +114,12 @@ namespace WarcraftPlugin.Classes
             if (Player == null || !Player.IsValid || !Player.PawnIsAlive)
                 return;
 
+            var now = Server.CurrentTime;
+            if (_nextPickaxeTime - now > 5f)
+                _nextPickaxeTime = 0f;
+            if (now < _nextPickaxeTime)
+                return;
+
             var trace = Player.RayTrace();
             if (trace == null)
                 return;
@@ -109,6 +132,7 @@ namespace WarcraftPlugin.Classes
 
             if (isCloseToMineableWall)
             {
+                _nextPickaxeTime = now + 0.5f;
                 var success = Warcraft.RollAbilityCheck(WarcraftPlayer.GetAbilityLevel(1), 30);
                 new PickAxeEffect(Player, 10, success, trace).Start();
             }
@@ -118,9 +142,10 @@ namespace WarcraftPlugin.Classes
         {
             Server.NextFrame(() =>
             {
-                if (!Player.IsValid || !Player.IsAlive()) return;
+                if (!Player.IsValid || !Player.IsAlive() || Player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist)) return;
+                if (Player.GetWarcraftPlayer()?.GetClass() != this) return;
                 var pawn = Player.PlayerPawn.Value;
-                if (pawn == null) return;
+                if (pawn == null || !pawn.IsValid) return;
 
                 //Dwarf is small
                 pawn.SetScale(0.8f);
@@ -138,7 +163,9 @@ namespace WarcraftPlugin.Classes
                             builderTool.AttributeManager.Item.CustomName = Localizer["dwarf_engineer.buildtool"];
                         }
                         builderTool.Clip1 = buildLevel * 3;
+                        Warcraft.SafeSetStateChanged(builderTool, "CBasePlayerWeapon", "m_iClip1");
                         builderTool.ReserveAmmo.Clear();
+                        Warcraft.SafeSetStateChanged(builderTool, "CBasePlayerWeapon", "m_pReserveAmmo");
                         builderTool.SetColor(Color.Red);
                     }
                 }
@@ -162,7 +189,8 @@ namespace WarcraftPlugin.Classes
                 {
                     Server.NextFrame(() =>
                     {
-                        if (!Player.IsValid) return;
+                        if (!Player.IsValid || !Player.IsAlive() || Player.Team is not (CsTeam.Terrorist or CsTeam.CounterTerrorist)) return;
+                        if (Player.GetWarcraftPlayer()?.GetClass() != this) return;
                         Player.GiveWeapon<CBasePlayerWeapon>("item_assaultsuit");
                         var armorBonus = WarcraftPlayer.GetAbilityLevel(2) * _stoneSkinArmorMultiplier;
                         Player.SetArmor(100 + armorBonus);
@@ -172,7 +200,8 @@ namespace WarcraftPlugin.Classes
 
                 Server.NextFrame(() =>
                 {
-                    if (!Player.IsValid) return;
+                    if (!Player.IsValid || !Player.IsAlive() || Player.IsBot) return;
+                    if (Player.GetWarcraftPlayer()?.GetClass() != this) return;
                     // Dirty fix to ensure color/equip events are processed
                     Player.ExecuteClientCommand("slot3");
                 });
@@ -216,6 +245,7 @@ namespace WarcraftPlugin.Classes
 
         private CBaseModelEntity _weaponDropEntity;
         private CDynamicProp _junkProp;
+        private bool _pickupEnabled;
 
         public override void OnStart()
         {
@@ -229,11 +259,11 @@ namespace WarcraftPlugin.Classes
                 if (pawn == null || pawn.WeaponServices == null) { Destroy(); return; }
 
                 // Workaround to spawn grenade, prevent pickup for a moment
-                CCSWeaponBaseGun weaponDrop;
+                CCSWeaponBase weaponDrop;
                 pawn.WeaponServices.PreventWeaponPickup = true;
                 try
                 {
-                    weaponDrop = Owner.GiveWeapon<CCSWeaponBaseGun>(grenadeName);
+                    weaponDrop = Owner.GiveWeapon<CCSWeaponBase>(grenadeName);
                 }
                 finally
                 {
@@ -249,22 +279,21 @@ namespace WarcraftPlugin.Classes
             }
             else
             {
-                // Hide the weapon drop and show junk instead
+                // Hide the weapon drop and show junk instead (DispatchSpawnWithModel avoids EF_IN_STAGING_LIST minidump stalls)
                 _weaponDropEntity = Warcraft.CreateEntityByNameSafe<CPhysicsPropMultiplayer>("prop_physics_multiplayer");
                 if (_weaponDropEntity == null) { Destroy(); return; }
-                _weaponDropEntity.DispatchSpawn();
-                WarcraftPlugin.Instance.DebugSetModel("[DwarfEngineer] WeaponDrop", _weaponDropEntity, "models/food/fruits/banana01a.vmdl");
-                _weaponDropEntity.SetModel("models/food/fruits/banana01a.vmdl");
+                const string bananaModel = "models/food/fruits/banana01a.vmdl";
                 _weaponDropEntity.Collision.CollisionGroup = (byte)CollisionGroup.COLLISION_GROUP_WEAPON;
+                _weaponDropEntity.Teleport(trace, new QAngle(), Vector.Zero);
+                _weaponDropEntity.DispatchSpawnWithModel(bananaModel, Owner);
                 _weaponDropEntity.SetColor(Color.FromArgb(0, 0, 0, 0)); // Make it invisible
 
                 _junkProp = Warcraft.CreateEntityByNameSafe<CDynamicProp>("prop_dynamic_override");
                 if (_junkProp == null) { Destroy(); return; }
-                _junkProp.DispatchSpawn();
-                WarcraftPlugin.Instance.DebugSetModel("[DwarfEngineer] JunkProp", _junkProp, "models/props/de_aztec/hr_aztec/aztec_walls/aztec_ground_rock_01_rock_01.vmdl");
-                _junkProp.SetModel("models/props/de_aztec/hr_aztec/aztec_walls/aztec_ground_rock_01_rock_01.vmdl");
+                const string rockModel = "models/props/de_aztec/hr_aztec/aztec_walls/aztec_ground_rock_01_rock_01.vmdl";
+                _junkProp.Teleport(_weaponDropEntity.AbsOrigin, new QAngle(), Vector.Zero);
+                _junkProp.DispatchSpawnWithModel(rockModel, Owner);
                 _junkProp.SetScale(RandomProvider.NextFloat() * 0.3f + 0.2f);
-                _junkProp.Teleport(_weaponDropEntity.AbsOrigin, null, null);
                 _junkProp.SetParent(_weaponDropEntity);
             }
 
@@ -286,8 +315,13 @@ namespace WarcraftPlugin.Classes
             if (_weaponDropEntity == null || !_weaponDropEntity.IsValid) { this.Destroy(); return; }
             if (success)
             {
-                if (_weaponDropEntity is CCSWeaponBaseGun gun)
-                    gun.CanBePickedUp = true;
+                if (!_pickupEnabled)
+                {
+                    if (_weaponDropEntity is CCSWeaponBase weapon)
+                        weapon.CanBePickedUp = true;
+                    _pickupEnabled = true;
+                    Destroy();
+                }
             }
             else
             {
@@ -303,14 +337,20 @@ namespace WarcraftPlugin.Classes
 
         public override void OnFinish()
         {
-            if (!success)
+            if (success)
             {
+                if (_weaponDropEntity is CCSWeaponBase weapon && weapon.IsValid)
+                    weapon.CanBePickedUp = true;
+            }
+            else
+            {
+                _junkProp.RemoveIfValid();
                 _weaponDropEntity.RemoveIfValid();
             }
         }
     }
 
-    internal class BuildEffect(CCSPlayerController owner) : WarcraftEffect(owner, onTickInterval: 0.01f)
+    internal class BuildEffect(CCSPlayerController owner) : WarcraftEffect(owner, onTickInterval: 0.03f)
     {
         internal class Prop
         {
@@ -344,11 +384,17 @@ namespace WarcraftPlugin.Classes
         private CPhysicsPropOverride _blueprintProp;
         private float _lastActionTick = Server.CurrentTime;
         private float _yawOffset = 0f;
+        private string _buildToolName;
+        private readonly Vector _scratchForward = new();
+        private readonly Vector _scratchRight = new();
+        private readonly Vector _scratchUp = new();
 
         public override void OnStart()
         {
             var pawn = Owner?.PlayerPawn?.Value;
             if (pawn == null) { Destroy(); return; }
+
+            _buildToolName = Localizer["dwarf_engineer.buildtool"];
 
             Server.NextFrame(() =>
             {
@@ -363,18 +409,16 @@ namespace WarcraftPlugin.Classes
             _blueprintProp = Warcraft.CreateEntityByNameSafe<CPhysicsPropOverride>("prop_physics_override");
             if (_blueprintProp == null) { Destroy(); return; }
 
-            _blueprintProp.Teleport(BlueprintPosition(), pawn.GetEyeAngles(), new Vector());
-            _blueprintProp.DispatchSpawn();
-            WarcraftPlugin.Instance.DebugSetModel("[DwarfEngineer] BlueprintInit", _blueprintProp, currentDef.ModelPath);
-            _blueprintProp.SetModel(currentDef.ModelPath);
-            _blueprintProp.AcceptInput("DisableGravity", _blueprintProp, _blueprintProp);
             _blueprintProp.Collision.CollisionGroup = (byte)CollisionGroup.COLLISION_GROUP_NEVER;
+            _blueprintProp.Teleport(BlueprintPosition(), pawn.GetEyeAngles(), Vector.Zero);
+            _blueprintProp.DispatchSpawnWithModel(currentDef.ModelPath, Owner);
+            _blueprintProp.AcceptInput("DisableGravity", _blueprintProp, _blueprintProp);
             _blueprintProp.SetColor(Color.FromArgb(150, 255, 255, 255));
         }
 
         public override void OnTick()
         {
-            if (!Owner.IsValid || !Owner.PawnIsAlive) return;
+            if (!Owner.IsValid || !Owner.PawnIsAlive) { Destroy(); return; }
             if (_blueprintProp == null || !_blueprintProp.IsValid) { Destroy(); return; }
 
             Vector velocity = Warcraft.CalculateTravelVelocity(_blueprintProp.AbsOrigin, BlueprintPosition(), 0.1f);
@@ -384,25 +428,31 @@ namespace WarcraftPlugin.Classes
             QAngle rotation = new(eyeAngles.X + currentDef.RotationOffset.X, eyeAngles.Y + _yawOffset + currentDef.RotationOffset.Y, eyeAngles.Z + currentDef.RotationOffset.Z);
             _blueprintProp.Teleport(null, rotation, velocity);
 
-            if (Server.CurrentTime - _lastActionTick < 0.3) return;
+            if (_lastActionTick - Server.CurrentTime > 5f)
+                _lastActionTick = 0f;
 
-            var movement = pawn.MovementServices;
-            if (movement == null) return;
-            ulong buttonState = movement.Buttons.ButtonStates[0];
-
-            if ((buttonState & (ulong)PlayerButtons.Attack2) != 0)
+            if (Server.CurrentTime - _lastActionTick >= 0.3f)
             {
-                _lastActionTick = Server.CurrentTime;
-                NextBlueprintProp();
+                var movement = pawn.MovementServices;
+                if (movement != null)
+                {
+                    ulong buttonState = movement.Buttons.ButtonStates[0];
+
+                    if ((buttonState & (ulong)PlayerButtons.Attack2) != 0)
+                    {
+                        _lastActionTick = Server.CurrentTime;
+                        NextBlueprintProp();
+                    }
+
+                    if ((buttonState & (ulong)PlayerButtons.Reload) != 0)
+                    {
+                        _lastActionTick = Server.CurrentTime;
+                        _yawOffset += 20;
+                    }
+                }
             }
 
-            if ((buttonState & (ulong)PlayerButtons.Reload) != 0)
-            {
-                _lastActionTick = Server.CurrentTime;
-                _yawOffset += 20;
-            }
-
-            if (!Owner.TryGetActiveWeapon(out var activeWeapon) || activeWeapon.GetCustomNameSafe() != Localizer["dwarf_engineer.buildtool"])
+            if (!Owner.TryGetActiveWeapon(out var activeWeapon) || activeWeapon.GetCustomNameSafe() != _buildToolName)
                 Destroy();
         }
 
@@ -415,8 +465,7 @@ namespace WarcraftPlugin.Classes
         {
             _yawOffset = 0;
             _currentPropIndex = (_currentPropIndex + 1) % Props.Count;
-            WarcraftPlugin.Instance.DebugSetModel("[DwarfEngineer] BlueprintNext", _blueprintProp, Props[_currentPropIndex].ModelPath);
-            _blueprintProp.SetModel(Props[_currentPropIndex].ModelPath);
+            _blueprintProp.SetModelTracked(Props[_currentPropIndex].ModelPath, Owner);
             if (Owner.TryGetAlivePawn(out var pawn))
             {
                 _blueprintProp.Teleport(BlueprintPosition(), pawn.GetEyeAngles(), new Vector());
@@ -432,10 +481,8 @@ namespace WarcraftPlugin.Classes
 
                 var prop = Warcraft.CreateEntityByNameSafe<CPhysicsPropOverride>("prop_physics_override");
                 if (prop == null) return;
-                prop.DispatchSpawn();
-                prop.Teleport(_blueprintProp.AbsOrigin, _blueprintProp.AbsRotation);
-                WarcraftPlugin.Instance.DebugSetModel("[DwarfEngineer] SpawnProp", prop, currentDef.ModelPath);
-                prop.SetModel(currentDef.ModelPath);
+                prop.Teleport(_blueprintProp.AbsOrigin, _blueprintProp.AbsRotation, Vector.Zero);
+                prop.DispatchSpawnWithModel(currentDef.ModelPath, Owner);
 
                 if (!currentDef.EnableGravity)
                 {
@@ -448,6 +495,7 @@ namespace WarcraftPlugin.Classes
 
                     prop.Collision.CollisionAttribute.InteractsAs = 136446081;
                     prop.Collision.CollisionGroup = (byte)CollisionGroup.COLLISION_GROUP_PUSHAWAY;
+                    Warcraft.SafeSetStateChanged(prop, "CBaseModelEntity", "m_Collision");
                     var propHealth = prop.CollisionBox().Volume / PropHealthScalingFactor;
                     prop.Health = (int)Math.Max(1f, propHealth);
                     prop.TakeDamageFlags = TakeDamageFlags_t.DFLAG_NONE;
@@ -458,30 +506,25 @@ namespace WarcraftPlugin.Classes
 
         private Vector BlueprintPosition()
         {
-            if (!Owner.TryGetAlivePawn(out var pawn))
-                return new Vector();
+            if (!Owner.TryGetAlivePawn(out var pawn) || pawn.AbsOrigin == null)
+                return Vector.Zero;
 
-            Vector pos = pawn.AbsOrigin.Clone();
-            Vector forward = new(), right = new(), up = new();
-
+            var origin = pawn.AbsOrigin;
             var eyeAngles = pawn.GetEyeAngles();
-            NativeAPI.AngleVectors(eyeAngles.Handle, forward.Handle, right.Handle, up.Handle);
+            NativeAPI.AngleVectors(eyeAngles.Handle, _scratchForward.Handle, _scratchRight.Handle, _scratchUp.Handle);
 
-            pos.Z += Owner.EyeHeight() - 20;
-            pos += forward * 70f;
-
-            // Apply local offset based on model definition
             Vector offset = Props[_currentPropIndex].Offset;
-            pos += right * offset.X;
-            pos += forward * offset.Y;
-            pos += up * offset.Z;
+            float forwardDist = 70f + offset.Y;
+            float x = origin.X + _scratchForward.X * forwardDist + _scratchRight.X * offset.X + _scratchUp.X * offset.Z;
+            float y = origin.Y + _scratchForward.Y * forwardDist + _scratchRight.Y * offset.X + _scratchUp.Y * offset.Z;
+            float z = origin.Z + (Owner.EyeHeight() - 20f) + _scratchForward.Z * forwardDist + _scratchRight.Z * offset.X + _scratchUp.Z * offset.Z;
 
-            return pos;
+            return new Vector(x, y, z);
         }
     }
 
 
-    internal class GoldRushEffect(CCSPlayerController owner, float duration, int healthBonus) : WarcraftEffect(owner, duration)
+    internal class GoldRushEffect(CCSPlayerController owner, float duration, int targetHealth) : WarcraftEffect(owner, duration)
     {
         public override void OnStart()
         {
@@ -490,7 +533,12 @@ namespace WarcraftPlugin.Classes
             Owner.AdrenalineSurgeEffect(Duration);
             pawn.SetColor(Color.Gold);
             Owner.EmitSound("BaseGrenade.JumpThrowM", volume: 0.5f);
-            Owner.SetHp(healthBonus);
+
+            var bonus = Math.Max(0, targetHealth - pawn.MaxHealth);
+            SetMaxHealthBonus(Owner, bonus, "goldrush");
+            SetVelocityMultiplier(Owner, 1.25f, "goldrush");
+            RefreshPlayerState(Owner);
+            Owner.SetHp(pawn.MaxHealth);
             Owner.Blind(Duration - 5, Color.FromArgb(50, 255, 255, 0));
         }
 
@@ -501,10 +549,21 @@ namespace WarcraftPlugin.Classes
 
         public override void OnFinish()
         {
-            if (!TryGetAliveOwnerPawn(out var pawn)) return;
-            Owner.GetWarcraftPlayer().GetClass().SetDefaultAppearance();
-            Owner.Unblind();
-            Owner.SetHp(pawn.MaxHealth);
+            if (Owner?.IsValid == true)
+            {
+                RemoveStateContributions(Owner, "goldrush");
+                RefreshPlayerState(Owner);
+                Owner.Unblind();
+                var finishPawn = Owner.PlayerPawn?.Value;
+                if (finishPawn != null && finishPawn.IsValid)
+                {
+                    finishPawn.HealthShotBoostExpirationTime = 0f;
+                    Warcraft.SafeSetStateChanged(finishPawn, "CCSPlayerPawn", "m_flHealthShotBoostExpirationTime");
+                }
+            }
+
+            if (!TryGetAliveOwnerPawn(out _)) return;
+            Owner.GetWarcraftPlayer()?.GetClass()?.SetDefaultAppearance();
         }
     }
 }

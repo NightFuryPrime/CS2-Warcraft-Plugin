@@ -25,9 +25,12 @@ namespace WarcraftPlugin.Adverts
 
         private void AdvertTick()
         {
+            if (_advertCount <= 0)
+                return;
+
             foreach (var player in PlayerCache.GetPlayers())
             {
-                if (!player.IsValid || player.IsBot) continue;
+                if (player == null || !player.IsValid || player.IsBot) continue;
                 player.PrintToChat($" {WarcraftPlugin.Instance.Localizer[$"advert.{_advertIndex}"]}");
             }
 

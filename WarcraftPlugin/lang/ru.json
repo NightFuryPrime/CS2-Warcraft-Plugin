@@ -19,7 +19,7 @@
   "menu.skills.available": "Улучшить навыки ({0} доступно)", // Upgrade skills ({0} available)
   "menu.skills.ultimate.level": "уровень {0}", // Level {0}
   "menu.shop": "Магазин предметов", // Item Shop
-  "menu.shop.carry_limit": "Вы не можете нести больше предметов.", // You cannot carry more items.
+  "menu.shop.carry_limit": "Вы не можете нести больше {0} предметов.", // You cannot carry more than {0} items.
   "menu.shop.already_owned": "У вас уже есть этот предмет.", // You already own this item.
   "menu.shop.not_enough_money": "Недостаточно денег!", // Not enough money!
   "menu.shop.bought": "Куплено {Green}[{Gold}{0}{Green}]", // Bought {Green}[{Gold}{0}{Green}]
@@ -32,7 +32,11 @@
   "xp.kill": "{Gold}+{0} XP {Default}за убийство {Green}{1} {Default}{2}{3}{4}", // +{0} XP for killing {1} {2}{3}{4}
   "xp.add": "Добавление {0} опыта игроку {1}", // Adding {0} XP to player {1}
   "xp.roundwin": "{Gold}+{0} XP {Default}за победу в раунде", // +{0} XP for round win
+  "xp.assist": "{Gold}+{0} XP {Default}за помощь в убийстве {Green}{1}",
+  "xp.bomb.plant": "{Gold}+{0} XP {Default}за установку бомбы",
+  "xp.bomb.defuse": "{Gold}+{0} XP {Default}за обезвреживание бомбы",
   "xp.roundinfo": "{Gold}{0} {Grey}| {White}Уровень {White}{1} {Grey}| {Lime}{2}{Default}/{Green}{3}{Default} ОП",
+  "ability.benefits.header": "Активные бонусы ({0})",
   "ability.ready": "{0} готово!", // {0} ready!
   "ultimate.countdown": "Ультимейт готов через {0}с", // Ultimate ready in {0}s
   "no.ultimate": "Нет уровней в ультимейте", // No ultimate levels
@@ -51,8 +55,24 @@
   "command.addxp": "добавитьопыт", // addxp
   "command.skills": "навыки", // skills
   "command.shopmenu": "магазин", // shopmenu
+  "command.cooldown.test": "testcooldowns",
   "command.help": "команды", // commands
   "command.help.description": "{Green}Введите {Gold}!class{Green} для смены класса, {Gold}!skills{Green} для улучшения навыков", // Type !class to change class, !skills to upgrade skills
+  "command.info": "info,stats,wcinfo",
+  "command.info.header": "Профиль Warcraft игрока {0}",
+  "command.info.race": "Класс",
+  "command.info.level.title": "Уровень",
+  "command.info.level": "{0}/{1} ({2}/{3} XP, {4} XP до след.)",
+  "command.info.abilities": "Способности",
+  "command.info.buffs": "Эффекты",
+  "command.info.buff.speed": "Модификатор скорости: {0:0.#}%",
+  "command.info.buff.gravity": "Модификатор гравитации: {0:0.#}%",
+  "command.info.buff.damage": "Снижение урона: {0:0.#}%",
+  "command.info.buff.immunity": "Иммунитет к магии: {0}",
+  "command.info.value.yes": "Да",
+  "command.info.value.no": "Нет",
+  "command.info.target_not_found": "Не удалось найти этого игрока.",
+  "command.info.unavailable": "Данные Warcraft недоступны для этого игрока.",
 
   //Adverts //Реклама
   "advert.0": "{Green}Хотите новый класс? Введите {Gold}!class{Green} для смены", // Want a new class? Type !class to change
@@ -83,27 +103,27 @@
   "barbarian.ability.1": "Закаленный в боях", // Battle Hardened
   "barbarian.ability.1.description": "Увеличивает здоровье на 20/40/60/80/100.", // Increases health by 20/40/60/80/100.
   "barbarian.ability.2": "Взрывающаяся бочка", // Exploding Barrel
-  "barbarian.ability.2.description": "Шанс 3-13% выбросить бочку при выстреле (зависит от оружия).", // 3-13% chance to throw a barrel on shot (depends on weapon).
+  "barbarian.ability.2.description": "Шанс 3–25% выбросить взрывную бочку при выстреле (зависит от оружия).", // 3-25% chance to throw a barrel on shot (depends on weapon).
   "barbarian.ability.3": "Жажда крови", // Bloodlust
   "barbarian.ability.3.description": "На 10с: бесконечные патроны, +30% скорости и регенерация здоровья.", // 10s: infinite ammo, +30% speed, health regen.
 
   "death_weaver.ability.0": "Cripple", // Cripple
   "death_weaver.ability.0.description": "33% шанс замедлить врага на 1/1.5/2/2.5/3 секунды.",
   "death_weaver.ability.1": "Unholy Frenzy", // Unholy Frenzy
-  "death_weaver.ability.1.description": "Шанс нанести дополнительный урон 10-50%.",
+  "death_weaver.ability.1.description": "Шанс нанести дополнительный урон 10/20/30/40/50%.",
   "death_weaver.ability.2": "Necromancer Master", // Necromancer Master
-  "death_weaver.ability.2.description": "50-100% шанс появиться со штурмовой винтовкой (по уровню).",
+  "death_weaver.ability.2.description": "50/62/75/88/100% шанс появиться со штурмовой винтовкой.",
   "death_weaver.ability.3": "Raise Skeleton", // Raise Skeleton
   "death_weaver.ability.3.description": "Возрождает случайного союзника.",
 
   "mage.ability.0": "Огненный шар", // Fireball
   "mage.ability.0.description": "Молотовы наносят 40/80/120/160/200 урона при взрыве.", // Molotovs deal 40/80/120/160/200 damage on explosion.
   "mage.ability.1": "Ледяной луч", // Ice Ray
-  "mage.ability.1.description": "Шанс 5/10/15/20/25% заморозить врага.", // 5/10/15/20/25% chance to freeze enemy.
+  "mage.ability.1.description": "Шанс 5/10/15/20/25% заморозить врага на месте на 0.75с.", // 5/10/15/20/25% chance to freeze enemy for 0.75s.
   "mage.ability.2": "Магический щит", // Magic Shield
   "mage.ability.2.description": "Регенерация 1 брони каждые 5/2.5/1.7/1.3/1с.", // 1 armor regen every 5/2.5/1.7/1.3/1s.
-  "mage.ability.3": "Телепорт", // Teleport
-  "mage.ability.3.description": "Телепортация в цель при нажатии ультимейта.", // Teleport to target on ultimate.
+  "mage.ability.3": "Магический рывок", // Arcane Dash
+  "mage.ability.3.description": "Стремительный рывок в направлении прицела.", // Dash rapidly in aimed direction.
 
   "necromancer.ability.0": "Высасывание жизни", // Life Drain
   "necromancer.ability.0.description": "Исцеление на 6/12/18/24/30% от нанесенного урона.", // Heal for 6/12/18/24/30% of dealt damage.
@@ -121,10 +141,10 @@
   "paladin.ability.2": "Кара", // Retribution
   "paladin.ability.2.description": "Шанс 15-75% снять 5-25 брони врага.", // 15-75% chance to remove 5-25 enemy armor.
   "paladin.ability.3": "Божественное воскрешение", // Divine Resurrection
-  "paladin.ability.3.description": "Мгновенно воскрешает случайного союзника.", // Instantly resurrects a random ally.
+  "paladin.ability.3.description": "Шанс 80% мгновенно воскресить павшего союзника (1 раз за раунд при успехе). Перезарядка: 60с.", // 80% chance to revive an ally (once per round on success).
 
   "ranger.ability.0": "Легкая поступь", // Light Step
-  "ranger.ability.0.description": "Рывок в воздухе с КД 10-2с (зависит от уровня).", // Air dash, cooldown 10-2s (by level).
+  "ranger.ability.0.description": "Рывок в воздухе с КД от 18с до 3.6с (зависит от уровня).", // Air dash, cooldown 18-3.6s (by level).
   "ranger.ability.1": "Капкан", // Trap
   "ranger.ability.1.description": "Муляж-ловушка наносит 10/20/30/40/50 урона.", // Dummy trap deals 10/20/30/40/50 damage.
   "ranger.ability.2": "Меткий стрелок", // Sharpshooter
@@ -142,7 +162,7 @@
   "rogue.ability.3.description": "Автоматическая дымовая шашка при смертельном уроне.", // Auto smoke bomb on lethal damage.
 
   "shapeshifter.ability.0": "Адаптивная маскировка", // Adaptive Disguise
-  "shapeshifter.ability.0.description": "Шанс 8-40% заспавниться под видом врага.", // 8-40% chance to spawn as enemy.
+  "shapeshifter.ability.0.description": "Шанс 8/16/24/32/40% заспавниться под видом врага.", // 8/16/24/32/40% chance to spawn as enemy.
   "shapeshifter.ability.1": "Двойник", // Double
   "shapeshifter.ability.1.description": "Создает клона на 5/10/15/20/25с.", // Creates clone for 5/10/15/20/25s.
   "shapeshifter.ability.2": "Синдром самозванца", // Impostor Syndrome
@@ -155,7 +175,7 @@
   "tinker.ability.1": "Запасные части", // Spare Parts
   "tinker.ability.1.description": "Шанс 4-20% не тратить патроны.", // 4-20% chance to not use ammo.
   "tinker.ability.2": "Пружинная ловушка", // Spring Trap
-  "tinker.ability.2.description": "Ловушка подбрасывает игроков с силой 500-2500.", // Trap launches players with 500-2500 force.
+  "tinker.ability.2.description": "Ловушка наносит 20 урона и подбрасывает игроков с силой 500/1000/1500/2000/2500.", // Trap deals 20 damage and launches players with 500/1000/1500/2000/2500 force.
   "tinker.ability.3": "Рой дронов", // Drone Swarm
   "tinker.ability.3.description": "Призывает рой атакующих дронов.", // Summons a swarm of attack drones.
 
@@ -184,16 +204,17 @@
   "hammerstorm.ability.2": "Боевой клич",
   "hammerstorm.ability.2.description": "Дополнительное здоровье и скорость передвижения.",
   "hammerstorm.ability.3": "Сила богов",
-  "hammerstorm.ability.3.description": "Увеличивает урон на 25% в течение 6 сек. Перезарядка: 20 сек.",
+  "hammerstorm.ability.3.description": "Увеличивает урон на 25% в течение 6 сек. Перезарядка: 15 сек.",
 
   "sacred_warrior.ability.0": "Внутренняя Жизнь",
   "sacred_warrior.ability.0.description": "Восстанавливает 1–5 HP. Ниже 40% HP — восстановление ×2.",
   "sacred_warrior.ability.1": "Пылающее Копьё",
   "sacred_warrior.ability.1.description": "Теряешь 5% HP, поджигаешь врага: 1–5 урона/сек. на 3 сек. до ×3 стаков.",
   "sacred_warrior.ability.2": "Кровь Берсерка",
-  "sacred_warrior.ability.2.description": "+1–4% скорости за каждые 7% недостающего HP.",
+  "sacred_warrior.ability.2.description": "+1/2/3/4/5% скорости за каждые 7% недостающего HP.",
   "sacred_warrior.ability.3": "Жертвенный Удар",
   "sacred_warrior.ability.3.description": "Тратишь 20% HP, наносишь 40% HP врага. КД: 40 сек.",
+  "sacred_warrior.lifebreak.nohp": "Вам нужно больше здоровья для Жертвенного Удара!",
 
   "silent_assassin.ability.0": "Уменьшение",
   "silent_assassin.ability.0.description": "Уменьшает размер модели на 15/20/25/30/35%.",
@@ -214,11 +235,18 @@
   "paladin.revive": "{Green}Вы были воскрешены!", // You have been resurrected!
   "paladin.revive.other": "{Green}{0}{Default} был воскрешен {Gold}{1}", // {0} was resurrected by {1}
   "paladin.revive.none": "{Red}Нет павших союзников для воскрешения!", // No fallen allies to resurrect!
+  "paladin.revive.fail": "{Red}Божественное воскрешение не удалось!",
+  "paladin.revive.used": "{Red}Божественное воскрешение уже использовано в этом раунде.",
+  "death_weaver.revive": "{Green}Вы были подняты из могилы!",
+  "death_weaver.revive.other": "{Green}{0}{Default} был поднят {Gold}{1}",
+  "death_weaver.revive.none": "{Red}Нет павших союзников для поднятия!",
+  "death_weaver.revive.fail": "{Red}Некромантия не смогла поднять душу!",
   "necromancer_classic.revive": "{Green}Вы подняты из мертвых!", // You are raised from the dead!
   "ranger.dash.cooldown": "{Red}Рывок{Default} на перезарядке!", // Dash on cooldown!
   "ranger.dash.ready": "{Green}Рывок{Default} готов!", // Dash ready!
+  "ranger.dash.active": "{Green}[Ranger]{Default} Рывок в воздухе!",
   "ranger.trappedby": "{red}Пойман ловушкой {green}{0}", // Trapped by {0}
-  "ranger.trapowner": "{green}{0}{default} поймал в ловушку {1}", // {0} trapped {1}
+  "ranger.trapowner": "{green}Поймал в ловушку {default}{0}!", // Trapped {0}!
   "rogue.backstab": "{Blue}[Удар в спину] {0} доп. урона", // [Backstab] {0} bonus damage
   "rogue.invsible": "[Невидим]", // [Invisible]
   "rogue.visible": "[Видим]", // [Visible]
@@ -229,6 +257,9 @@
   "shadowblade.evaded": "{Green}Уклонение от {LightYellow}{0}{Green} урона!", // Evaded {0} damage!
   "shadowblade.evaded.attacker": "{LightYellow}{0} {Green}уклонился от атаки!", // {0} evaded your attack!
   "shadowblade.shadowstep": "{DarkBlue}Шаг в тень!", // Shadow Step!
+  "shadowblade.shadowstep.chance": "{DarkBlue}Шаг в тень! {Grey}({0}% шанс)",
+  "shadowblade.shadowstep.blocked": "{LightRed}Шаг в тень не удался — нет безопасного места.",
+  "shadowblade.cloak.active": "{Green}Плащ теней активен ({0}% невидимости).",
   "shadowblade.venomstrike": "{Green}Отравлен {LightYellow}{0} {Green}на {DarkRed}{1} {Green}урона!", // Poisoned {0} for {1} damage!
   "shadowblade.venomstrike.victim": "{Green}Отравлен на {DarkRed}{0} {Green}урона!", // Poisoned for {0} damage!
   "dwarf_engineer.buildtool": "Инструмент строителя", // Builder tool
@@ -242,6 +273,14 @@
   "item.amulet_of_the_cat.name": "Амулет Кота",
   "item.amulet_of_the_cat.description": "Бесшумные шаги",
   "item.amulet_of_the_cat.activated": "Бесшумные шаги активированы.",
+  "item.weapon_insurance.name": "Страховка оружия",
+  "item.weapon_insurance.description": "Восстанавливает текущее оружие в следующем раунде после смерти (расходуется).",
+  "item.weapon_insurance.granted": "Страховка оружия восстановит этот арсенал после следующей смерти.",
+  "item.weapon_insurance.applied": "Страховка оружия восстановила ваш арсенал.",
+  "item.deathbound_bulwark.name": "Оплот Смерти",
+  "item.deathbound_bulwark.description": "Снижает входящий урон от оружия на {0}%.",
+  "item.blademail.name": "Обратная броня",
+  "item.blademail.description": "{0}% шанс вернуть {1}% входящего урона от оружия.",
   "item.amulet_of_vitality.name": "Амулет Живучести",
   "item.amulet_of_vitality.description": "Увеличивает макс. HP на {0}",
   "item.boots_of_speed.name": "Сапоги Скорости",

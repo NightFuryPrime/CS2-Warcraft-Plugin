@@ -11,6 +11,7 @@ using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Modules.Timers;
 using Microsoft.Extensions.Localization;
 using WarcraftPlugin.lang;
+using WarcraftPlugin.Diagnostics;
 
 namespace WarcraftPlugin.Models
 {
@@ -74,9 +75,14 @@ namespace WarcraftPlugin.Models
 
         private float _killFeedIconTick;
         private KillFeedIcon? _killFeedIcon;
+        private IWarcraftAbility[] _localizedAbilities;
         public abstract void Register();
 
         public virtual void OnPlayerSpawned() { }
+
+        public virtual void OnPlayerDisconnected() { }
+
+        public virtual HookResult OnTakeDamagePre(CCSPlayerPawn victimPawn, CTakeDamageInfo info) => HookResult.Continue;
 
         public virtual void PlayerChangingToAnotherRace()
         {
@@ -89,9 +95,9 @@ namespace WarcraftPlugin.Models
 
         public virtual List<string> PreloadResources { get; } = [];
         public virtual List<string> WeaponWhitelist { get; } = [];
-        public readonly IStringLocalizer Localizer = WarcraftPlugin.Instance.Localizer;
+        public readonly IStringLocalizer Localizer = WarcraftPlugin.Instance?.Localizer;
 
-        public void SetDefaultAppearance()
+        public virtual void SetDefaultAppearance()
         {
             RunWhenPawnReady(() =>
             {
@@ -106,8 +112,7 @@ namespace WarcraftPlugin.Models
 
                 if (AppliesDefaultModel && !string.IsNullOrEmpty(model))
                 {
-                    WarcraftPlugin.Instance?.DebugSetModel("SetDefaultAppearance", pawn, model);
-                    pawn.SetModel(model);
+                    pawn.SetModelTracked(model, Player);
                 }
             });
         }
@@ -123,12 +128,19 @@ namespace WarcraftPlugin.Models
             if (!ready)
             {
                 if (attempt >= maxAttempts) return;
-                WarcraftPlugin.Instance?.DebugLog($"RunWhenPawnReady defer for {Player?.PlayerName} attempt {attempt + 1}");
-                WarcraftPlugin.Instance?.AddTimer(0.05f, () => RunWhenPawnReady(action, attempt + 1));
-                return;
+            using var debug = DebugTrace.Begin(Player, this);
+            debug.Log(DebugCategory.Functions, "pawn.ready", "deferred", "pawn_unavailable", new(Amount: attempt + 1));
+            var operation = DebugTrace.Current;
+            WarcraftPlugin.Instance?.AddTimer(0.05f, () =>
+            {
+                using var resumed = DebugTrace.Resume(operation);
+                RunWhenPawnReady(action, attempt + 1);
+            }, TimerFlags.STOP_ON_MAPCHANGE);
+            return;
             }
 
-            WarcraftPlugin.Instance?.DebugLog($"RunWhenPawnReady executing for {Player?.PlayerName} after {attempt} attempts");
+            using var readyDebug = DebugTrace.Begin(Player, this);
+            readyDebug.Log(DebugCategory.Functions, "pawn.ready", "returned", "pawn_available", new(Amount: attempt));
             action();
         }
 
@@ -199,14 +211,30 @@ namespace WarcraftPlugin.Models
 
         public IWarcraftAbility GetAbility(int index)
         {
-            var ability = Abilities[index];
+            var abilities = Abilities;
+            if (abilities == null || index < 0 || index >= abilities.Count)
+                return null;
+
+            if (Localizer == null)
+                return abilities[index];
+
+            _localizedAbilities ??= new IWarcraftAbility[abilities.Count];
+            if (index < _localizedAbilities.Length && _localizedAbilities[index] != null)
+                return _localizedAbilities[index];
+
+            var ability = abilities[index];
             var abilityNameKey = $"{InternalName}.ability.{index}";
             var abilityDescriptionKey = $"{InternalName}.ability.{index}.description";
 
-            return new WarcraftAbility(
+            var localized = new WarcraftAbility(
                 Localizer.Exists(abilityNameKey) ? Localizer[abilityNameKey] : ability.DisplayName,
                 Localizer.Exists(abilityDescriptionKey) ? Localizer[abilityDescriptionKey] : ability.Description
             );
+
+            if (index < _localizedAbilities.Length)
+                _localizedAbilities[index] = localized;
+
+            return localized;
         }
 
         protected void HookEvent<T>(Action<T> handler, HookMode hookMode = HookMode.Pre) where T : GameEvent
@@ -264,15 +292,34 @@ namespace WarcraftPlugin.Models
             var ability = Abilities[abilityIndex];
 
             if (ability is WarcraftCooldownAbility cooldownAbility)
+            {
                 CooldownManager.StartCooldown(WarcraftPlayer, abilityIndex, customCooldown ?? cooldownAbility.Cooldown);
+                using var debug = DebugTrace.Begin(Player, this);
+                debug.Log(DebugCategory.Abilities, "ability.cooldown", "started", "cooldown_set",
+                    new(Ability: abilityIndex, Amount: customCooldown ?? cooldownAbility.Cooldown));
+            }
         }
 
         public void InvokeAbility(int abilityIndex)
         {
+            using var debug = DebugTrace.Begin(Player, this);
             if (_abilityHandlers.TryGetValue(abilityIndex, out Action value))
             {
-                value.Invoke();
+                var started = debug.Includes(DebugCategory.Abilities) ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                debug.Log(DebugCategory.Abilities, "ability.handler", "started", "handler_registered", new(Ability: abilityIndex));
+                try
+                {
+                    value.Invoke();
+                }
+                catch
+                {
+                    debug.Log(DebugCategory.Abilities, "ability.handler", "failed", "handler_exception", new(Ability: abilityIndex), started);
+                    throw;
+                }
+                debug.Log(DebugCategory.Abilities, "ability.handler", "returned", "handler_finished", new(Ability: abilityIndex), started);
             }
+            else
+                debug.Log(DebugCategory.Abilities, "ability.handler", "rejected", "no_handler", new(Ability: abilityIndex));
         }
 
         public void ResetCooldowns()

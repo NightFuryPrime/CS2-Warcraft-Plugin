@@ -61,6 +61,14 @@ At round end, the plugin:
 
 ## Damage and death behavior
 
+### Pre-damage pipeline
+
+Before pawn health or armor is reduced, `EventSystem` hooks CounterStrikeSharp's `Listeners.OnPlayerTakeDamagePre` listener to evaluate:
+
+- `Shadowblade` Evasion and `Talisman of Evasion` (cancels incoming damage cleanly with `HookResult.Handled`)
+- `Deathbound Bulwark` (scales `CTakeDamageInfo.Damage` pre-hit)
+- `Rogue` Smokebomb lethal interception (intercepts otherwise lethal hits before death)
+
 ### Hurt pipeline
 
 The event system turns `EventPlayerHurt` into two Warcraft-facing paths:
@@ -72,10 +80,11 @@ This lets races and items participate in:
 
 - bonus damage
 - on-hit poison or slow
-- evasion
 - reflection
 - armor stripping
 - other hurt-time passives
+
+Scripted damage applied via `Warcraft.TakeDamage` is tracked via `PendingScriptedHurt` so deferred nested `EventPlayerHurt` callbacks and `SuppressesWeaponOnHitProcs` suppress recursive weapon-hit triggers (for example preventing `Blademail` or scripted DoTs from re-triggering weapon on-hit passives or reflecting infinitely).
 
 ### Death pipeline
 
@@ -137,6 +146,18 @@ Persistent shop items are not currently stored in SQLite. Weapon Insurance is se
 - Bots auto-spend skill points on level-up.
 - Bot ultimates are managed by a dedicated controller if enabled in config.
 
+## Derived player state and invisibility
+
+- `DerivedPlayerStateManager` separates true player baselines (speed, gravity, max health) from additive/multiplicative class and item modifiers so stacked effects remove cleanly without corrupting baselines.
+- `MaintainActiveStates()` re-enforces active slow/freeze modifiers against CS2's `+0.4/s` velocity recovery, while `PeekVelocity()` exposes the true pre-freeze velocity for ice/freeze effects.
+- `WarcraftInvisibilityManager` coordinates invisibility sources across classes and restricts `CheckTransmit` entity culling to opacity `>= 0.99f` so partial alpha invisibility renders properly.
+
+## Safe entity, effect, and menu lifecycle
+
+- `Warcraft.DispatchSpawnWithModel` passes `CEntityKeyValues("model", ...)` before `DispatchSpawn` to avoid engine staging-list asserts and model-less prop warnings.
+- `EffectManager` runs a final `OnTick()` before effect expiry so duration-end ticks are not skipped, and guards re-entrant `Destroy()` calls via `IsRemoved`.
+- Menu timers use `TimerFlags.STOP_ON_MAPCHANGE`, and `CS2MenuManager` supports O(1) `SeekToItem`, handle-based session keys when `SteamID == 0`, and skipping `MySQL` initialization when `Host` is empty.
+
 ## Precache and resources
 
 The plugin precaches:
@@ -193,9 +214,11 @@ Files:
 - `warcraft-YYYYMMDD.log`
   - daily persistent log output
 - `warcraft-breadcrumbs.log`
-  - rolling breadcrumb history for risky execution paths
+  - rolling breadcrumb history for risky execution paths (flushed asynchronously via a background writer channel)
 - `warcraft-last-breadcrumb.log`
   - last recorded breadcrumb, useful when the server process dies before normal exception logging
+
+`PerformanceDiagnostics` also records event and tick timings into a bounded ring buffer only while a `perf.capture` window is active, reporting min/avg/p95/max latencies without accumulating unbounded memory.
 
 The breadcrumb system is especially useful for server-level crashes because native engine faults often do not produce a managed plugin exception. The plugin writes breadcrumbs before high-risk areas such as:
 
@@ -212,3 +235,5 @@ Recommended crash workflow:
 4. Narrow the issue to the responsible subsystem before testing code changes.
 
 This does not guarantee a full stack trace for an engine crash, but it significantly improves the odds of finding the last plugin-controlled operation before the process died.
+
+For a reproducible gameplay problem, see [Debugging and Troubleshooting](Debugging-and-Troubleshooting) for targeted captures and how to correlate them with these logs.

@@ -48,10 +48,10 @@ public class ChatMenuInstance(CCSPlayerController player, ChatMenu menu) : BaseM
     /// </summary>
     public override void Display()
     {
-        if (Menu is not ChatMenu chatMenu)
+        if (IsDisposed || Player == null || !Player.IsValid || Menu is not ChatMenu chatMenu)
             return;
 
-        Player.PrintToChat($"{chatMenu.ChatMenu_TitleColor} {chatMenu.Title}");
+        Player.PrintToChat($" {chatMenu.ChatMenu_TitleColor}{chatMenu.Title}");
         Player.PrintToChat($"---");
 
         int keyOffset = 1;

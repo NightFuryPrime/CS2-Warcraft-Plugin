@@ -37,11 +37,7 @@ namespace WarcraftPlugin.Core
         {
             foreach (var flushedEntry in flushedEntries)
             {
-                if (_dirtyPlayers.TryGetValue(flushedEntry.Snapshot.SteamId, out var currentEntry) &&
-                    currentEntry.Version == flushedEntry.Version)
-                {
-                    _dirtyPlayers.TryRemove(flushedEntry.Snapshot.SteamId, out _);
-                }
+                _dirtyPlayers.TryRemove(new KeyValuePair<long, DirtyPlayerProgress>(flushedEntry.Snapshot.SteamId, flushedEntry));
             }
         }
 

@@ -7,11 +7,15 @@ namespace WarcraftPlugin.Menu.WarcraftMenu
 {
     internal static class SkillsMenu
     {
-        internal static void Show(WarcraftPlayer wcPlayer, int selectedOptionIndex = 0)
+        internal static void Show(WarcraftPlayer wcPlayer, int? selectedOptionIndex = null)
         {
-            var plugin = WarcraftPlugin.Instance;
+            if (wcPlayer?.Player == null || !wcPlayer.Player.IsValid)
+                return;
 
+            var plugin = WarcraftPlugin.Instance;
             var warcraftClass = wcPlayer.GetClass();
+            if (plugin == null || warcraftClass == null)
+                return;
 
             var builder = MenuBuilder.Create(@$"<font color='{warcraftClass.DefaultColor.AdjustBrightness(1.3f).ToHex()}' class='{FontSizes.FontSizeM}'>{warcraftClass.LocalizedDisplayName}</font><font color='gold' class='{FontSizes.FontSizeSm}'> - {plugin.Localizer["menu.skills.level"]} {wcPlayer.GetLevel()}</font><br>
                 <font color='#90EE90' class='{FontSizes.FontSizeS}'>{plugin.Localizer["menu.skills.available", AbilityProgression.GetFreeSkillPoints(wcPlayer)]}</font>");
@@ -46,8 +50,11 @@ namespace WarcraftPlugin.Menu.WarcraftMenu
                 {
                     if (wcPlayer.IsMaxLevel)
                     {
-                        color = Color.MediumPurple;
-                        displayString = $"<font color='{color.Name}' class='{FontSizes.FontSizeSm}'>{ability.DisplayName} {abilityProgressString}</font>";
+                        if (!isDisabled)
+                        {
+                            color = Color.MediumPurple;
+                            displayString = $"<font color='{color.Name}' class='{FontSizes.FontSizeSm}'>{ability.DisplayName} {abilityProgressString}</font>";
+                        }
                     }
                     else
                     {
@@ -62,17 +69,23 @@ namespace WarcraftPlugin.Menu.WarcraftMenu
                 var abilityIndex = i;
                 builder.AddOption(displayString, subDisplayString, (p, opt) =>
                 {
-                    if (!isDisabled)
+                    if (p == null || !p.IsValid)
+                        return;
+
+                    var livePlayer = p.GetWarcraftPlayer();
+                    if (livePlayer == null)
+                        return;
+
+                    if (!isDisabled && livePlayer.GrantAbilityLevel(abilityIndex))
                     {
-                        wcPlayer.GrantAbilityLevel(abilityIndex);
-                        plugin.MarkPlayerProgressDirty(wcPlayer.Player, "skill-menu");
+                        plugin.MarkPlayerProgressDirty(p, "skill-menu");
                     }
                     else
                     {
                         p.PlayLocalSound("sounds/ui/menu_invalid.vsnd");
                     }
 
-                    Show(wcPlayer, opt.Index);
+                    Show(livePlayer, opt.Index);
                 });
             }
 

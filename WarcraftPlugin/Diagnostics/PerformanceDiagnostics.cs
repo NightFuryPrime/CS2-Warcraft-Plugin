@@ -70,7 +70,7 @@ internal sealed class PerformanceDiagnostics : IDisposable
         return _capturing ? new PerformanceScope(this, metric) : default;
     }
 
-    internal bool Start(int requestedSeconds, CCSPlayerController requester, out string message)
+    internal bool Start(int requestedSeconds, CCSPlayerController? requester, out string message)
     {
         if (_capturing)
         {
@@ -83,9 +83,21 @@ internal sealed class PerformanceDiagnostics : IDisposable
         _requester = requester;
         _capturing = true;
         _completionTimer?.Kill();
-        _completionTimer = _plugin.AddTimer(seconds, () => Complete("timer"));
+        _completionTimer = _plugin.AddTimer(seconds, () => Complete("timer"), TimerFlags.STOP_ON_MAPCHANGE);
         message = $"Warcraft performance capture started for {seconds} seconds.";
-        PersistentLogger.Info(nameof(PerformanceDiagnostics), message, mirrorConsole: false);
+        PersistentLogger.Info(nameof(PerformanceDiagnostics), message, mirrorConsole: true);
+        return true;
+    }
+
+    internal bool Stop(out string report)
+    {
+        if (!_capturing)
+        {
+            report = "No Warcraft performance capture is currently running.";
+            return false;
+        }
+
+        report = Complete("manual") ?? string.Empty;
         return true;
     }
 
@@ -95,24 +107,28 @@ internal sealed class PerformanceDiagnostics : IDisposable
             _samples?.Record(metric, elapsedStopwatchTicks);
     }
 
-    private void Complete(string reason)
+    private string? Complete(string reason)
     {
         if (!_capturing)
-            return;
+            return null;
 
         _capturing = false;
+        _completionTimer?.Kill();
         _completionTimer = null;
         var report = BuildReport(reason);
         _samples = null;
         PersistentLogger.Info(nameof(PerformanceDiagnostics), report, mirrorConsole: true);
+        Server.PrintToConsole($"[Warcraft] {report}");
 
         var requester = _requester;
         _requester = null;
-        if (requester?.IsValid == true)
+        if (requester?.IsValid == true && !requester.IsBot)
         {
             requester.PrintToChat(" [Warcraft] Performance capture complete. Full report was written to the Warcraft log.");
             requester.PrintToConsole(report);
         }
+
+        return report;
     }
 
     private string BuildReport(string reason)
@@ -199,8 +215,11 @@ internal sealed class PerformanceSampleBuffer
         samples.TotalTicks += elapsed;
         if (elapsed > samples.MaxTicks)
             samples.MaxTicks = elapsed;
+
+        var ringIndex = (samples.Count - 1) % samples.Values.Length;
+        samples.Values[ringIndex] = elapsed;
         if (samples.StoredCount < samples.Values.Length)
-            samples.Values[samples.StoredCount++] = elapsed;
+            samples.StoredCount++;
     }
 
     internal PerformanceStatistics GetStatistics(PerformanceMetric metric)

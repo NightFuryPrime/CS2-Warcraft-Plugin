@@ -9,7 +9,7 @@
     <RootNamespace>WarcraftPlugin</RootNamespace>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
     <Title>Warcraft CounterstrikeSharp Plugin</Title>
-    <Version>4.2.0</Version>
+    <Version>4.3.1</Version>
     <Authors>WnGui</Authors>
     <Description>An open-source Warcraft mod for CS2 featuring a fully-fledged RPG system</Description>
     <RepositoryUrl>https://github.com/Wngui/CS2WarcraftMod</RepositoryUrl>
@@ -18,7 +18,16 @@
     <PackageOutputPath>$(OutputPath)</PackageOutputPath>
     <PackageReadmeFile>Readme.md</PackageReadmeFile>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <EnableSmokeTestHarness Condition="'$(EnableSmokeTestHarness)' == ''">false</EnableSmokeTestHarness>
   </PropertyGroup>
+
+  <PropertyGroup Condition="'$(EnableSmokeTestHarness)' == 'true'">
+    <DefineConstants>$(DefineConstants);WC_SMOKETEST</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(EnableSmokeTestHarness)' != 'true'">
+    <Compile Remove="Diagnostics\ServerSmokeTest*.cs" />
+  </ItemGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -48,16 +57,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Update="lang\da.json">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </None>
-    <None Update="lang\ru.json">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </None>
-    <None Update="lang\en.json">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </None>
-    <None Update="lang\tr.json">
+    <None Update="lang\**\*.json">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
     <None Include="Resources\nuget\Readme.md">

@@ -22,14 +22,17 @@ internal class MaskOfDeath : ShopItem
 
     internal override void OnPlayerHurtOther(EventPlayerHurtOther @event)
     {
-        if (@event.Attacker == null || !@event.Attacker.IsAlive()) return;
+        if (@event.DmgHealth <= 0 || @event.Attacker == null || !@event.Attacker.IsAlive()) return;
+        if (!@event.Attacker.TryGetAlivePawn(out var pawn) || pawn.Health >= pawn.MaxHealth) return;
 
         if (Warcraft.RollChance((float)(LifeStealChance * 100)))
         {
-            if (!@event.Attacker.TryGetAlivePawn(out var pawn)) return;
-            var heal = (int)Math.Ceiling(@event.DmgHealth * LifeStealPercent);
+            var effectiveDamage = Math.Min(@event.DmgHealth, 150);
+            var heal = (int)Math.Ceiling(effectiveDamage * LifeStealPercent);
+            if (heal <= 0) return;
+
             var newHp = Math.Min(pawn.Health + heal, pawn.MaxHealth);
-            @event.Attacker.SetHp((int)newHp);
+            @event.Attacker.SetHp(newHp);
         }
     }
 }

@@ -16,6 +16,9 @@ namespace WarcraftPlugin.Summons
 {
     internal class Drone
     {
+        private const string DroneBallModel = "models/props/de_dust/hr_dust/dust_soccerball/dust_soccer_ball001.vmdl";
+        private const string DroneTurretModel = "models/tools/bullet_hit_marker.vmdl";
+
         private CPhysicsPropMultiplayer _drone;
         private CDynamicProp _model;
         private CDynamicProp _turret;
@@ -50,6 +53,7 @@ namespace WarcraftPlugin.Summons
 
         private void Activate()
         {
+            using var debug = DebugTrace.Begin(_owner);
             Deactivate();
             if (_owner?.IsValid != true)
             {
@@ -64,93 +68,73 @@ namespace WarcraftPlugin.Summons
                 return;
             }
 
+            var spawnPosition = _owner.CalculatePositionInFront(Position);
+
             //Spawn animation
-            var droneSpawnAnimation = Warcraft.SpawnParticle(_owner.CalculatePositionInFront(Position), "particles/ui/ui_electric_gold.vpcf");
+            var droneSpawnAnimation = Warcraft.SpawnParticle(spawnPosition, "particles/ui/ui_electric_gold.vpcf");
             if (droneSpawnAnimation != null)
             {
                 droneSpawnAnimation.SetParent(ownerPawn);
             }
 
-            //Create drone physics object
+            //Create drone physics object (CEntityKeyValues model via DispatchSpawnWithModel avoids both no-model warnings and EF_IN_STAGING_LIST minidump stalls)
             _drone = Utilities.CreateEntityByName<CPhysicsPropMultiplayer>("prop_physics_multiplayer");
             if (_drone == null || !_drone.IsValid)
             {
                 PersistentLogger.Error(nameof(Drone), "Failed to create drone physics prop.");
                 return;
             }
-            _drone.DispatchSpawn();
-            WarcraftPlugin.Instance.AddTimer(0.0f, () =>
-            {
-                if (!_drone.IsValid) return;
-                _drone.SetColor(Color.FromArgb(0, 255, 255, 255));
-                WarcraftPlugin.Instance.DebugSetModel("[Drone] Body", _drone, "models/props/de_dust/hr_dust/dust_soccerball/dust_soccer_ball001.vmdl");
-                _drone.SetModel("models/props/de_dust/hr_dust/dust_soccerball/dust_soccer_ball001.vmdl");
-            });
+            _drone.Teleport(spawnPosition, ownerPawn.V_angle, Vector.Zero);
+            _drone.DispatchSpawnWithModel(DroneBallModel, _owner);
+            _drone.SetColor(Color.FromArgb(0, 255, 255, 255));
 
             //Create drone body
             _model = Utilities.CreateEntityByName<CDynamicProp>("prop_dynamic");
             if (_model == null || !_model.IsValid)
             {
                 PersistentLogger.Error(nameof(Drone), "Failed to create drone body prop.");
+                Deactivate();
                 return;
             }
-            _model.DispatchSpawn();
-            WarcraftPlugin.Instance.AddTimer(0.0f, () =>
-            {
-                if (!_model.IsValid) return;
-                WarcraftPlugin.Instance.DebugSetModel("[Drone] Model", _model, "models/props/de_dust/hr_dust/dust_soccerball/dust_soccer_ball001.vmdl");
-                _model.SetModel("models/props/de_dust/hr_dust/dust_soccerball/dust_soccer_ball001.vmdl");
-                _model.SetColor(Color.FromArgb(255, 0, 0, 0));
-            });
+            _model.Teleport(spawnPosition, new QAngle(175, 30, 0), Vector.Zero);
+            _model.DispatchSpawnWithModel(DroneBallModel, _owner);
+            _model.SetColor(Color.FromArgb(255, 0, 0, 0));
 
             //Create drone turret
             _turret = Utilities.CreateEntityByName<CDynamicProp>("prop_dynamic");
             if (_turret == null || !_turret.IsValid)
             {
                 PersistentLogger.Error(nameof(Drone), "Failed to create drone turret prop.");
+                Deactivate();
                 return;
             }
-            _turret.DispatchSpawn();
-            WarcraftPlugin.Instance.AddTimer(0.0f, () =>
-            {
-                if (!_turret.IsValid) return;
-                WarcraftPlugin.Instance.DebugSetModel("[Drone] Turret", _turret, "models/tools/bullet_hit_marker.vmdl");
-                _turret.SetModel("models/tools/bullet_hit_marker.vmdl");
-            });
+            _turret.Teleport(spawnPosition, new QAngle(0, 310, 0), Vector.Zero);
+            _turret.DispatchSpawnWithModel(DroneTurretModel, _owner);
+            _turret.SetColor(Color.FromArgb(255, 0, 0, 0));
 
             //Attach drone turret to body
             _turret.SetParent(_model, offset: new Vector(2, 2, 2), rotation: new QAngle(0, 310, 0));
-            PersistentLogger.Breadcrumb(nameof(Drone), "Applying drone visual setup.", throttleMs: 0);
-            var turretSkeleton = _turret.CBodyComponent?.SceneNode?.GetSkeletonInstance();
-            if (turretSkeleton != null)
-            {
-                turretSkeleton.Scale = 0.8f;
-            }
-            _turret.SetColor(Color.FromArgb(255, 0, 0, 0));
+            PersistentLogger.Breadcrumb(nameof(Drone), "setup", "Applying drone visual setup.", throttleMs: 250);
+            _turret.SetScale(0.8f);
 
             //Attach drone body to physics object
             _model.SetParent(_drone, rotation: new QAngle(175, 30, 0));
-            var modelSkeleton = _model.CBodyComponent?.SceneNode?.GetSkeletonInstance();
-            if (modelSkeleton != null)
-            {
-                modelSkeleton.Scale = 0.8f;
-            }
-
-            _drone.Teleport(_owner.CalculatePositionInFront(Position), ownerPawn.V_angle, new Vector(nint.Zero));
+            _model.SetScale(0.8f);
         }
 
         internal void Deactivate()
         {
+            using var debug = DebugTrace.Begin(_owner);
             _target = null;
 
+            _lazerDot?.RemoveIfValid();
             _turret?.RemoveIfValid();
             _model?.RemoveIfValid();
             _drone?.RemoveIfValid();
-            _lazerDot?.RemoveIfValid();
+            _lazerDot = null;
             _turret = null;
             _model = null;
             _drone = null;
-            _lazerDot = null;
             foreach (var timer in _shotTimers)
             {
                 timer?.Kill();
@@ -168,35 +152,71 @@ namespace WarcraftPlugin.Summons
                 return;
 
             var ownerPawn = _owner.PlayerPawn?.Value;
-            if (!_owner.IsValid || ownerPawn == null || !ownerPawn.IsValid || _drone == null || !_drone.IsValid) return;
+            if (ownerPawn == null || !ownerPawn.IsValid || ownerPawn.AbsOrigin == null || _drone == null || !_drone.IsValid || _drone.AbsOrigin == null) return;
+
             var nextDronePosition = _owner.CalculatePositionInFront(Position);
             Vector velocity = Warcraft.CalculateTravelVelocity(_drone.AbsOrigin, nextDronePosition, 0.5f);
             _drone.Teleport(null, ownerPawn.V_angle, velocity);
 
             //Ensure drone is not stuck
             float droneDistanceToPlayer = (ownerPawn.AbsOrigin - _drone.AbsOrigin).Length();
-            if (droneDistanceToPlayer > 500) _drone.Teleport(_owner.CalculatePositionInFront(Position), ownerPawn.V_angle, new Vector(nint.Zero));
+            if (droneDistanceToPlayer > 500)
+                _drone.Teleport(nextDronePosition, ownerPawn.V_angle, Vector.Zero);
 
-            //Update laser to point at target
-            if (_target != null)
+            UpdateLaserBeam();
+
+            var now = Server.CurrentTime;
+            if (_nextScanTime - now > 5f)
+                _nextScanTime = 0f;
+
+            if (!IsFireRateCooldown && now >= _nextScanTime)
             {
-                if (_turret == null || !_turret.IsValid)
-                    return;
-
-                _lazerDot = Warcraft.DrawLaserBetween(_turret.CalculatePositionInFront(new Vector(0, 30, 2)), _target, Color.FromArgb(15, 255, 0, 0), 0.2f, 0.2f);
-            }
-
-            if (!IsFireRateCooldown && Server.CurrentTime >= _nextScanTime)
-            {
-                _nextScanTime = Server.CurrentTime + ScanInterval;
+                _nextScanTime = now + ScanInterval;
                 ScanAndShoot();
             }
+        }
+
+        private void UpdateLaserBeam()
+        {
+            if (_target == null || _turret == null || !_turret.IsValid)
+            {
+                if (_lazerDot != null)
+                {
+                    _lazerDot.RemoveIfValid();
+                    _lazerDot = null;
+                }
+                return;
+            }
+
+            var startPos = _turret.CalculatePositionInFront(new Vector(0, 30, 2));
+            if (_lazerDot == null || !_lazerDot.IsValid)
+            {
+                _lazerDot = Warcraft.CreateEntityByNameSafe<CBeam>("beam");
+                if (_lazerDot == null)
+                    return;
+
+                _lazerDot.Render = Color.FromArgb(15, 255, 0, 0);
+                _lazerDot.Width = 0.2f;
+                _lazerDot.Teleport(startPos, new QAngle(), Vector.Zero);
+                _lazerDot.EndPos.X = _target.X;
+                _lazerDot.EndPos.Y = _target.Y;
+                _lazerDot.EndPos.Z = _target.Z;
+                _lazerDot.DispatchSpawn();
+                return;
+            }
+
+            _lazerDot.Teleport(startPos, null, null);
+            _lazerDot.EndPos.X = _target.X;
+            _lazerDot.EndPos.Y = _target.Y;
+            _lazerDot.EndPos.Z = _target.Z;
+            Warcraft.SafeSetStateChanged(_lazerDot, "CBeam", "m_vecEndPos");
         }
 
         private void ScanAndShoot()
         {
             var ownerPawn = _owner?.PlayerPawn?.Value;
-            if (_owner?.IsValid != true || ownerPawn == null || !ownerPawn.IsValid || _turret == null || !_turret.IsValid)
+            var wcPlayer = _owner?.GetWarcraftPlayer();
+            if (_owner?.IsValid != true || wcPlayer == null || ownerPawn == null || !ownerPawn.IsValid || _turret == null || !_turret.IsValid)
                 return;
 
             _scanCandidates.Clear();
@@ -205,6 +225,9 @@ namespace WarcraftPlugin.Summons
             foreach (var player in PlayerCache.GetPlayers())
             {
                 if (player == null || !player.IsAlive() || player.Handle == _owner.Handle || player.AllyOf(_owner))
+                    continue;
+
+                if (WarcraftInvisibilityManager.IsInvisible(player))
                     continue;
 
                 var pawn = player.PlayerPawn?.Value;
@@ -224,9 +247,10 @@ namespace WarcraftPlugin.Summons
                 _scanCandidates.Insert(insertionIndex, (player, distanceSquared));
             }
 
+            var isRocket = Warcraft.RollChance(GetRocketChance(wcPlayer.GetAbilityLevel(0)));
             foreach (var candidate in _scanCandidates)
             {
-                if (TryShootTarget(candidate.Player))
+                if (TryShootTarget(candidate.Player, isRocket))
                     return;
             }
         }
@@ -234,7 +258,9 @@ namespace WarcraftPlugin.Summons
         internal void EnemySpotted(CCSPlayerController enemy)
         {
             var wcPlayer = _owner?.GetWarcraftPlayer();
-            if (_owner?.IsValid != true || wcPlayer == null)
+            if (_owner?.IsValid != true || wcPlayer == null || enemy == null || !enemy.IsAlive() || enemy.AllyOf(_owner))
+                return;
+            if (_turret == null || !_turret.IsValid || _turret.AbsOrigin == null || WarcraftInvisibilityManager.IsInvisible(enemy))
                 return;
 
             if (!IsFireRateCooldown)
@@ -242,12 +268,20 @@ namespace WarcraftPlugin.Summons
                 var droneLevel = wcPlayer.GetAbilityLevel(0);
                 var timesToShoot = droneLevel + 3;
 
-                TryShootTarget(enemy);
+                if (!TryShootTarget(enemy, isRocket: false))
+                    return;
 
-                for (var i = 0; i < timesToShoot; i++)
+                for (var i = 1; i < timesToShoot; i++)
                 {
-                    // Only fire bullets, no rockets
-                    var timer = WarcraftPlugin.Instance.AddTimer((float)(0.2 * i), () => TryShootTarget(enemy, false));
+                    bool isLastShot = i == timesToShoot - 1;
+                    Timer timer = null;
+                    timer = WarcraftPlugin.Instance.AddTimer(0.2f * i, () =>
+                    {
+                        if (timer != null) _shotTimers.Remove(timer);
+                        TryShootTarget(enemy, false);
+                        if (isLastShot)
+                            _target = null;
+                    }, TimerFlags.STOP_ON_MAPCHANGE);
                     _shotTimers.Add(timer);
                 }
             }
@@ -255,32 +289,47 @@ namespace WarcraftPlugin.Summons
 
         private bool TryShootTarget(CCSPlayerController target, bool isRocket = false)
         {
+            using var debug = DebugTrace.Begin(_owner);
             var ownerPawn = _owner?.PlayerPawn?.Value;
             if (_owner?.IsValid != true || ownerPawn == null || !ownerPawn.IsValid || _owner.GetWarcraftPlayer() == null)
                 return false;
 
             var targetPawn = target?.PlayerPawn?.Value;
-            if (target == null || !target.IsAlive() || targetPawn == null || !targetPawn.IsValid)
-                return false;
-
-            if (_turret != null && _turret.IsValid)
+            if (target == null || !target.IsAlive() || targetPawn == null || !targetPawn.IsValid || targetPawn.AbsOrigin == null || WarcraftInvisibilityManager.IsInvisible(target))
             {
+                debug.Log(DebugCategory.Abilities, "tinker.drone_shot", "rejected", "target_ineligible", new(Ability: 0));
+                _target = null;
+                return false;
+            }
+
+            if (_turret != null && _turret.IsValid && _turret.AbsOrigin != null)
+            {
+                if (Warcraft.Distance(_turret.AbsOrigin, targetPawn.AbsOrigin) > ScanRange)
+                {
+                    debug.Log(DebugCategory.Abilities, "tinker.drone_shot", "rejected", "target_out_of_range", new(Ability: 0));
+                    _target = null;
+                    return false;
+                }
+
                 var turretMuzzle = _turret.CalculatePositionInFront(new Vector(0, 30, 2));
                 var targetPoint = targetPawn.EyePosition(-8);
                 var traceStart = GetTraceStart(turretMuzzle, targetPoint);
                 var trace = RayTracer.TraceLine(traceStart, targetPoint, ignoreEntity: ownerPawn);
                 if (trace.Reaches(targetPawn.Handle))
                 {
+                    debug.Log(DebugCategory.Abilities, "tinker.drone_shot", "selected", "line_of_sight",
+                        debug.Includes(DebugCategory.Abilities) ? new(Ability: 0, Target: (int)targetPawn.Index) : default);
                     _target = targetPoint;
 
                     if (!IsFireRateCooldown)
                     {
-                        //start fireing cooldown
                         IsFireRateCooldown = true;
+                        _fireRateTimer?.Kill();
                         _fireRateTimer = WarcraftPlugin.Instance.AddTimer(_fireRate, () =>
                         {
-                            IsFireRateCooldown = false; _target = null;
-                        });
+                            IsFireRateCooldown = false;
+                            _target = null;
+                        }, TimerFlags.STOP_ON_MAPCHANGE);
                     }
 
                     if (isRocket)
@@ -295,13 +344,60 @@ namespace WarcraftPlugin.Summons
                 }
                 else
                 {
-                    PersistentLogger.Breadcrumb(nameof(Drone), $"Skipping drone shot after line-of-sight trace: {trace.State}.", throttleMs: 1000);
+                    debug.Log(DebugCategory.Abilities, "tinker.drone_shot", "rejected",
+                        trace.State == RayTracer.TraceState.Failed ? "trace_failed" :
+                        trace.HitEntity == nint.Zero ? "blocked_by_wall" : "blocked_by_entity",
+                        debug.Includes(DebugCategory.Abilities) ? new(Ability: 0, Target: (int)targetPawn.Index) : default);
+                    PersistentLogger.Breadcrumb(nameof(Drone), "los-skip", $"Skipping drone shot after line-of-sight trace: {trace.State}.", throttleMs: 1000);
                     _target = null;
                 }
             }
 
             return false;
         }
+
+#if WC_SMOKETEST
+        internal bool? ProbeBlockedShotForSmokeTest(CCSPlayerController target)
+        {
+            if (_turret?.IsValid != true || !_owner.TryGetAlivePawn(out var ownerPawn) ||
+                !target.TryGetAlivePawn(out var targetPawn) || targetPawn.AbsOrigin is not { } initial)
+                return null;
+            var original = initial.Clone();
+            var muzzle = _turret.CalculatePositionInFront(new Vector(0, 30, 2));
+            try
+            {
+                for (var radius = 120; radius <= 540; radius += 60)
+                {
+                    for (var angle = 0; angle < 360; angle += 15)
+                    {
+                        var radians = angle * MathF.PI / 180;
+                        var point = muzzle.Clone().Add(x: radius * MathF.Cos(radians), y: radius * MathF.Sin(radians));
+                        var ground = RayTracer.TraceLine(point.Clone().Add(z: 75), point.Clone().Add(z: -200), targetPawn);
+                        if (ground.State != RayTracer.TraceState.Hit || ground.End is not { } floor)
+                            continue;
+                        var eye = floor.Clone().Add(z: 55);
+                        if (RayTracer.TraceLine(floor.Clone().Add(z: 4), eye, targetPawn).State != RayTracer.TraceState.Clear)
+                            continue;
+                        var forecast = RayTracer.TraceLine(GetTraceStart(muzzle, eye), eye, ownerPawn);
+                        if (forecast.State != RayTracer.TraceState.Hit || forecast.HitEntity != nint.Zero)
+                            continue;
+                        targetPawn.Teleport(floor.Clone().Add(z: 2), null, Vector.Zero);
+                        var targetPoint = targetPawn.EyePosition(-8);
+                        var observed = RayTracer.TraceLine(GetTraceStart(muzzle, targetPoint), targetPoint, ownerPawn);
+                        if (observed.State == RayTracer.TraceState.Hit && observed.HitEntity == nint.Zero)
+                            return TryShootTarget(target);
+                        targetPawn.Teleport(original, null, Vector.Zero);
+                    }
+                }
+                return null;
+            }
+            finally
+            {
+                if (targetPawn.IsValid)
+                    targetPawn.Teleport(original, null, Vector.Zero);
+            }
+        }
+#endif
 
         private static Vector GetTraceStart(Vector muzzle, Vector targetPoint)
         {
@@ -327,19 +423,20 @@ namespace WarcraftPlugin.Summons
             _turret.EmitSound("Weapon_M4A1.Silenced");
 
             //dodamage to target
-            target.TakeDamage(wcPlayer.GetAbilityLevel(0) * 1, _owner, KillFeedIcon.controldrone);
+            var damage = Math.Max(1, wcPlayer.GetAbilityLevel(0));
+            target.TakeDamage(damage, _owner, KillFeedIcon.controldrone);
         }
 
         private void FireRocket(Vector muzzle, Vector endPos)
         {
-            if (_turret == null || !_turret.IsValid)
+            if (_turret == null || !_turret.IsValid || _owner?.IsValid != true)
                 return;
 
             var ownerPawn = _owner.PlayerPawn?.Value;
             if (ownerPawn == null || !ownerPawn.IsValid)
                 return;
 
-            PersistentLogger.Breadcrumb(nameof(Drone), "Firing drone rocket.", throttleMs: 0);
+            PersistentLogger.Breadcrumb(nameof(Drone), "rocket", "Firing drone rocket.", throttleMs: 250);
             var rocket = Utilities.CreateEntityByName<CHEGrenadeProjectile>("hegrenade_projectile");
             if (rocket == null || !rocket.IsValid)
                 return;
@@ -347,9 +444,15 @@ namespace WarcraftPlugin.Summons
             Vector velocity = Warcraft.CalculateTravelVelocity(_turret.AbsOrigin, endPos, 1);
 
             rocket.Teleport(muzzle, rocket.AbsRotation, velocity);
+            if (_owner.PlayerPawn != null && _owner.PlayerPawn.IsValid)
+            {
+                rocket.Thrower.Raw = _owner.PlayerPawn.Raw;
+                Schema.SetSchemaValue(rocket.Handle, "CBaseGrenade", "m_hThrower", _owner.PlayerPawn.Raw); //Fixes killfeed
+            }
             rocket.DispatchSpawn();
             if (_owner.PlayerPawn != null && _owner.PlayerPawn.IsValid)
             {
+                rocket.Thrower.Raw = _owner.PlayerPawn.Raw;
                 Schema.SetSchemaValue(rocket.Handle, "CBaseGrenade", "m_hThrower", _owner.PlayerPawn.Raw); //Fixes killfeed
             }
 
@@ -357,10 +460,12 @@ namespace WarcraftPlugin.Summons
             Warcraft.SpawnParticle(rocket.AbsOrigin, "particles/explosions_fx/explosion_hegrenade_smoketrails.vpcf", 1);
             rocket.EmitSound("Weapon_Nova.Pump", volume: 0.5f);
 
-            rocket.AcceptInput("InitializeSpawnFromWorld");
+            rocket.AcceptInput("InitializeSpawnFromWorld", ownerPawn);
+            _owner.GetWarcraftPlayer()?.GetClass()?.SetKillFeedIcon(KillFeedIcon.controldrone);
 
             rocket.Damage = 40;
             rocket.DmgRadius = 200;
+            rocket.DetonateTime = Server.CurrentTime + 1.5f;
         }
     }
 }

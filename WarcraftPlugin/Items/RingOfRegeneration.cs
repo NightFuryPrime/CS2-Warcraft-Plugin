@@ -27,10 +27,10 @@ internal class RingOfRegeneration : ShopItem
 
         public override void OnTick()
         {
-            if (!TryGetAliveOwnerPawn(out var pawn)) return;
+            if (regenPerSecond <= 0 || !TryGetAliveOwnerPawn(out var pawn)) return;
             if (pawn.Health < pawn.MaxHealth)
             {
-                Owner.SetHp(pawn.Health + regenPerSecond);
+                Owner.SetHp(Math.Min(pawn.Health + regenPerSecond, pawn.MaxHealth));
             }
         }
 

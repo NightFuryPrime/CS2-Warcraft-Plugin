@@ -8,6 +8,7 @@ using System.Drawing;
 using System.Linq;
 using WarcraftPlugin.Core;
 using WarcraftPlugin.Core.Effects;
+using WarcraftPlugin.Diagnostics;
 using WarcraftPlugin.Helpers;
 using WarcraftPlugin.Models;
 using static CounterStrikeSharp.API.Core.Listeners;
@@ -27,7 +28,10 @@ namespace WarcraftPlugin.Classes
         private CDynamicProp _playerShapeshiftProp;
         private CDynamicProp _cameraProp;
         private OnTick? _updateCameraListener;
-        private readonly List<string> _weaponList = [];
+        private readonly record struct SavedWeaponState(string WeaponName, int Clip1, int ReserveAmmo);
+        private readonly List<SavedWeaponState> _weaponList = [];
+        private bool _hadKnifeBeforeShift;
+        private static readonly HashSet<Shapeshifter> _activeInstances = new();
 
         private readonly List<IWarcraftAbility> _abilities =
         [
@@ -41,6 +45,7 @@ namespace WarcraftPlugin.Classes
 
         public override void Register()
         {
+            _activeInstances.Add(this);
             RegisterAbilities()
                 .Bind(3, Ultimate);
 
@@ -53,8 +58,28 @@ namespace WarcraftPlugin.Classes
                 .Hook<EventDecoyStarted>(DecoyStart);
         }
 
+        internal static void CleanupAllCameras()
+        {
+            foreach (var instance in _activeInstances.ToArray())
+            {
+                instance.BreakTransformation();
+            }
+            _activeInstances.Clear();
+        }
+
+        public override void SetDefaultAppearance()
+        {
+            if (_isDisguised || _isShapeshifted)
+                return;
+
+            base.SetDefaultAppearance();
+        }
+
         private void DecoyStart(EventDecoyStarted decoy)
         {
+            if (decoy.Userid == null || Player == null || !Player.IsValid || decoy.Userid.Handle != Player.Handle)
+                return;
+
             if (WarcraftPlayer.GetAbilityLevel(1) > 0)
             {
                 Utilities.GetEntityFromIndex<CDecoyProjectile>(decoy.Entityid)?.RemoveIfValid();
@@ -71,7 +96,10 @@ namespace WarcraftPlugin.Classes
 
                 var skeleton = pawn.CBodyComponent?.SceneNode?.GetSkeletonInstance();
                 var initialPlayerModel = skeleton?.ModelState?.ModelName;
-                WarcraftPlugin.Instance.DebugLog($"[Shapeshifter] Captured default model '{initialPlayerModel}' for {Player?.PlayerName}");
+                using var debug = DebugTrace.Begin(Player, this);
+                if (debug.Includes(DebugCategory.Models))
+                    debug.Log(DebugCategory.Models, "shapeshifter.default_model", "observed", "pawn_model",
+                        new(ObservedModel: Warcraft.ModelAsset(initialPlayerModel)));
                 if (Player.Team == CsTeam.CounterTerrorist)
                     DefaultModel.CTModel = initialPlayerModel;
                 else
@@ -87,7 +115,7 @@ namespace WarcraftPlugin.Classes
                 if (WarcraftPlayer.GetAbilityLevel(1) > 0)
                 {
                     var decoy = Player.GiveWeapon<CDecoyGrenade>("weapon_decoy");
-                    if (decoy != null)
+                    if (decoy?.AttributeManager?.Item != null)
                     {
                         decoy.AttributeManager.Item.CustomName = Localizer["shapeshifter.ability.1"];
                     }
@@ -102,8 +130,9 @@ namespace WarcraftPlugin.Classes
 
         private void Disguise()
         {
+            if (Player == null || !Player.IsValid || !Player.IsAlive()) return;
             var teamToDisguise = Player.Team == CsTeam.CounterTerrorist ? CsTeam.Terrorist : CsTeam.CounterTerrorist;
-            var enemyplayer = PlayerCache.GetPlayers().Where(x => x.Team == teamToDisguise && x.PawnIsAlive).FirstOrDefault();
+            var enemyplayer = PlayerCache.GetPlayers().FirstOrDefault(x => x != null && x.IsValid && x.Team == teamToDisguise && x.IsAlive());
 
             if (enemyplayer == null)
             {
@@ -113,20 +142,21 @@ namespace WarcraftPlugin.Classes
 
             RunWhenPawnReady(() =>
             {
+                if (Player == null || !Player.IsValid || !Player.IsAlive() || !enemyplayer.IsValid) return;
                 var pawn = Player.PlayerPawn?.Value;
-                if (pawn == null) return;
+                if (pawn == null || !pawn.IsValid) return;
 
                 pawn.SetColor(Color.White);
 
-                var modelName = enemyplayer?.PlayerPawn?.Value?.CBodyComponent?.SceneNode?.GetSkeletonInstance()?.ModelState?.ModelName;
+                var modelName = enemyplayer.PlayerPawn?.Value?.CBodyComponent?.SceneNode?.GetSkeletonInstance()?.ModelState?.ModelName;
                 if (!string.IsNullOrEmpty(modelName))
                 {
-                    WarcraftPlugin.Instance.DebugSetModel("[Shapeshifter] Disguise", pawn, modelName);
-                    pawn.SetModel(modelName);
+                    pawn.SetModelTracked(modelName, Player);
                 }
                 else
                 {
-                    WarcraftPlugin.Instance.DebugLog($"[Shapeshifter] Failed to fetch disguise model for {Player?.PlayerName}");
+                    using var debug = DebugTrace.Begin(Player, this);
+                    debug.Log(DebugCategory.Models, "shapeshifter.disguise", "rejected", "missing_model");
                     Player.PrintToChat(" " + Localizer["shapeshifter.disguise.failed"]);
                     return;
                 }
@@ -153,8 +183,15 @@ namespace WarcraftPlugin.Classes
             BreakTransformation();
         }
 
+        public override void OnPlayerDisconnected()
+        {
+            _activeInstances.Remove(this);
+            BreakTransformation();
+        }
+
         public override void PlayerChangingToAnotherRace()
         {
+            _activeInstances.Remove(this);
             BreakTransformation();
             base.PlayerChangingToAnotherRace();
         }
@@ -178,9 +215,14 @@ namespace WarcraftPlugin.Classes
 
         private void UnDisguise()
         {
-            SetDefaultAppearance();
-
             _isDisguised = false;
+            if (Player == null || !Player.IsValid) return;
+
+            var pawn = Player.PlayerPawn?.Value;
+            if (pawn != null && pawn.IsValid)
+            {
+                SetDefaultAppearance();
+            }
 
             Player.PrintToChat(" " + Localizer["shapeshifter.disguise.revealed"]);
         }
@@ -188,9 +230,17 @@ namespace WarcraftPlugin.Classes
         private void UnShapeshift()
         {
             _isShapeshifted = false;
-            _playerShapeshiftProp?.RemoveIfValid();
+            _playerShapeshiftProp?.RemoveIfValid(Player);
+            _playerShapeshiftProp = null;
 
-            SetDefaultAppearance();
+            if (Player != null && Player.IsValid)
+            {
+                var pawn = Player.PlayerPawn?.Value;
+                if (pawn != null && pawn.IsValid)
+                {
+                    SetDefaultAppearance();
+                }
+            }
 
             //unattach camera & listener
             UnhookCamera();
@@ -201,18 +251,21 @@ namespace WarcraftPlugin.Classes
         {
             if (_updateCameraListener != null)
             {
-                WarcraftPlugin.Instance.RemoveListener(_updateCameraListener);
+                WarcraftPlugin.Instance?.RemoveListener(_updateCameraListener);
                 _updateCameraListener = null;
             }
 
-            var pawn = Player.PlayerPawn?.Value;
-            if (pawn?.CameraServices != null)
+            if (Player != null && Player.IsValid)
             {
-                pawn.CameraServices.ViewEntity.Raw = uint.MaxValue;
-                Utilities.SetStateChanged(pawn, "CBasePlayerPawn", "m_pCameraServices");
+                var pawn = Player.PlayerPawn?.Value;
+                if (pawn != null && pawn.IsValid && pawn.CameraServices != null)
+                {
+                    pawn.CameraServices.ViewEntity.Raw = uint.MaxValue;
+                    Utilities.SetStateChanged(pawn, "CBasePlayerPawn", "m_pCameraServices");
+                }
             }
 
-            _cameraProp?.RemoveIfValid();
+            _cameraProp?.RemoveIfValid(Player);
             _cameraProp = null;
         }
 
@@ -228,18 +281,21 @@ namespace WarcraftPlugin.Classes
             //Check if reshapeshifting
             if (_isShapeshifted)
             {
-                var model = Props[RandomProvider.Next(Props.Count - 1)];
-                WarcraftPlugin.Instance.DebugSetModel("[Shapeshifter] ReShapeshift", _playerShapeshiftProp, model);
-                _playerShapeshiftProp.SetModel(model);
+                if (_playerShapeshiftProp != null && _playerShapeshiftProp.IsValid)
+                {
+                    var model = Props[RandomProvider.Next(Props.Count)];
+                    _playerShapeshiftProp.SetModelTracked(model, Player);
+                    StartCooldown(3);
+                }
                 return;
             }
+
+            var pawn = Player?.PlayerPawn?.Value;
+            if (pawn == null || !pawn.IsValid || pawn.CameraServices == null) return;
 
             BreakTransformation();
             if (!WeaponStrip())
                 return;
-
-            var pawn = Player.PlayerPawn?.Value;
-            if (pawn == null) return;
 
             pawn.SetColor(Color.FromArgb(0, 255, 255, 255));
 
@@ -250,7 +306,8 @@ namespace WarcraftPlugin.Classes
                 SetDefaultAppearance();
                 return;
             }
-            _cameraProp.DispatchSpawn();
+            _cameraProp.Teleport(Player.CalculatePositionInFront(-110, 90), pawn.V_angle, Vector.Zero);
+            _cameraProp.DispatchSpawnWithModel("models/tools/bullet_hit_marker.vmdl", Player);
             _cameraProp.SetColor(Color.FromArgb(0, 255, 255, 255));
 
             _playerShapeshiftProp = Warcraft.CreateEntityByNameSafe<CDynamicProp>("prop_dynamic_override");
@@ -262,18 +319,16 @@ namespace WarcraftPlugin.Classes
                 SetDefaultAppearance();
                 return;
             }
-            _playerShapeshiftProp.DispatchSpawn();
 
             _playerShapeshiftProp.Collision.CollisionGroup = (byte)CollisionGroup.COLLISION_GROUP_NEVER;
             _playerShapeshiftProp.Collision.SolidFlags = 12;
             _playerShapeshiftProp.Collision.SolidType = SolidType_t.SOLID_VPHYSICS;
             _playerShapeshiftProp.Spawnflags = 256U;
 
-            var shapeshiftModel = Props[RandomProvider.Next(Props.Count - 1)];
-            WarcraftPlugin.Instance.DebugSetModel("[Shapeshifter] Shapeshift", _playerShapeshiftProp, shapeshiftModel);
-            _playerShapeshiftProp.SetModel(shapeshiftModel);
-
-            _playerShapeshiftProp.Teleport(pawn.AbsOrigin, pawn.AbsRotation, new Vector());
+            var shapeshiftModel = Props[RandomProvider.Next(Props.Count)];
+            _playerShapeshiftProp.Teleport(pawn.AbsOrigin, pawn.AbsRotation, Vector.Zero);
+            _playerShapeshiftProp.DispatchSpawnWithModel(shapeshiftModel, Player);
+            Warcraft.SafeSetStateChanged(_playerShapeshiftProp, "CBaseModelEntity", "m_Collision");
             _playerShapeshiftProp.SetParent(pawn);
 
             pawn.CameraServices.ViewEntity.Raw = _cameraProp.EntityHandle.Raw;
@@ -284,36 +339,68 @@ namespace WarcraftPlugin.Classes
             WarcraftPlugin.Instance.RegisterListener(_updateCameraListener);
 
             _isShapeshifted = true;
+            StartCooldown(3);
         }
 
         private void UpdateCamera()
         {
-            if (_cameraProp == null || !_cameraProp.IsValid || !Player.IsAlive())
+            if (Player == null || !Player.IsValid || !Player.IsAlive())
             {
                 UnhookCamera();
                 return;
             }
 
+            if (_cameraProp == null || !_cameraProp.IsValid)
+            {
+                if (_isShapeshifted)
+                    UnShapeshift();
+                else
+                    UnhookCamera();
+                return;
+            }
+
             var pawn = Player.PlayerPawn?.Value;
-            if (pawn == null || pawn.MovementServices == null)
+            if (pawn == null || !pawn.IsValid || pawn.MovementServices == null)
             {
                 BreakTransformation();
                 return;
             }
 
             //Unhook if attack button is pressed
-            if ((pawn.MovementServices.Buttons.ButtonStates[0] & (ulong)PlayerButtons.Attack) == 1)
+            if ((pawn.MovementServices.Buttons.ButtonStates[0] & (ulong)PlayerButtons.Attack) != 0)
             {
                 BreakTransformation();
                 return;
             }
 
-            _cameraProp.Teleport(Player.CalculatePositionInFront(-110, 90), pawn.V_angle, new Vector());
+            var eyePos = pawn.EyePosition();
+            var desiredPos = Player.CalculatePositionInFront(-110, 90);
+            var trace = RayTracer.TraceLine(eyePos, desiredPos, ignoreEntity: pawn);
+            var finalPos = desiredPos;
+            if (trace.State == RayTracer.TraceState.Hit && trace.End != null)
+            {
+                var dx = trace.End.X - eyePos.X;
+                var dy = trace.End.Y - eyePos.Y;
+                var dz = trace.End.Z - eyePos.Z;
+                var dist = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist > 8f)
+                {
+                    var scale = (dist - 8f) / dist;
+                    finalPos = new Vector(eyePos.X + dx * scale, eyePos.Y + dy * scale, eyePos.Z + dz * scale);
+                }
+                else
+                {
+                    finalPos = eyePos;
+                }
+            }
+
+            _cameraProp.Teleport(finalPos, pawn.V_angle, Vector.Zero);
         }
 
         private bool WeaponStrip()
         {
             _weaponList.Clear();
+            _hadKnifeBeforeShift = false;
             var pawn = Player.PlayerPawn?.Value;
             if (pawn == null || pawn.WeaponServices == null) return false;
 
@@ -325,40 +412,83 @@ namespace WarcraftPlugin.Classes
 
                 foreach (var weapon in pawn.WeaponServices.MyWeapons)
                 {
-                    var heldWeapon = weapon.Value;
-                    if (heldWeapon == null || !heldWeapon.IsValid || !ShouldPreserveWeapon(heldWeapon.DesignerName))
+                    var heldWeapon = weapon?.Value;
+                    if (heldWeapon == null || !heldWeapon.IsValid)
                         continue;
 
-                    _weaponList.Add(heldWeapon.DesignerName);
+                    var normalized = WeaponTypes.NormalizeName(heldWeapon.DesignerName);
+                    if (normalized.StartsWith("knife", StringComparison.Ordinal))
+                    {
+                        _hadKnifeBeforeShift = true;
+                        continue;
+                    }
+
+                    if (normalized == "c4")
+                        continue;
+
+                    if (ShouldPreserveWeapon(heldWeapon.DesignerName) ||
+                        normalized is "taser" or "decoy" or "flashbang" or "hegrenade" or "smokegrenade" or "molotov" or "incgrenade")
+                    {
+                        var ccsWeapon = heldWeapon.As<CCSWeaponBase>();
+                        var canonicalName = !string.IsNullOrWhiteSpace(ccsWeapon?.VData?.Name)
+                            ? ccsWeapon.VData.Name
+                            : heldWeapon.DesignerName;
+                        var reserve = heldWeapon.ReserveAmmo.Length > 0
+                            ? heldWeapon.ReserveAmmo[0]
+                            : -1;
+                        _weaponList.Add(new SavedWeaponState(canonicalName, heldWeapon.Clip1, reserve));
+                    }
                 }
 
                 Player.RemoveWeapons();
                 return true;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 pawn.WeaponServices.PreventWeaponPickup = false;
                 _weaponList.Clear();
-                WarcraftPlugin.Instance.DebugLog($"[Shapeshifter] Weapon strip failed for {Player?.PlayerName}: {ex.Message}");
+                using var debug = DebugTrace.Begin(Player, this);
+                debug.Log(DebugCategory.Gameplay, "shapeshifter.weapon_strip", "failed", "weapon_operation_exception");
                 return false;
             }
         }
 
         private void WeaponRestore()
         {
-            var pawn = Player.PlayerPawn?.Value;
-            if (pawn == null || pawn.WeaponServices == null) return;
+            var pawn = Player?.PlayerPawn?.Value;
+            if (pawn == null || !pawn.IsValid || pawn.WeaponServices == null) return;
 
             pawn.WeaponServices.PreventWeaponPickup = false;
             if (Player.IsAlive())
             {
-                foreach (var weapon in _weaponList)
+                if (_hadKnifeBeforeShift && Player.GetWeaponBySlot(gear_slot_t.GEAR_SLOT_KNIFE) == null)
                 {
-                    Player.GiveWeapon(weapon);
+                    var knifeName = Player.Team == CsTeam.Terrorist ? "weapon_knife_t" : "weapon_knife";
+                    Player.GiveWeapon(knifeName);
+                }
+
+                foreach (var saved in _weaponList)
+                {
+                    var restored = Player.GiveWeapon(saved.WeaponName);
+                    if (restored != null && restored.IsValid)
+                    {
+                        if (saved.Clip1 >= 0)
+                        {
+                            restored.Clip1 = saved.Clip1;
+                            Warcraft.SafeSetStateChanged(restored, "CBasePlayerWeapon", "m_iClip1");
+                        }
+
+                        if (saved.ReserveAmmo >= 0 && restored.ReserveAmmo.Length > 0)
+                        {
+                            restored.ReserveAmmo[0] = saved.ReserveAmmo;
+                            Warcraft.SafeSetStateChanged(restored, "CBasePlayerWeapon", "m_pReserveAmmo");
+                        }
+                    }
                 }
             }
 
             _weaponList.Clear();
+            _hadKnifeBeforeShift = false;
         }
 
         internal static bool ShouldPreserveWeapon(string designerName)
@@ -423,13 +553,17 @@ namespace WarcraftPlugin.Classes
         public override void OnStart() { _startingTickInterval = OnTickInterval; }
         public override void OnTick()
         {
+            if (Owner == null || !Owner.IsValid || !Owner.IsAlive()) return;
             var pawn = Owner.PlayerPawn?.Value;
-            if (pawn == null || pawn.EntitySpottedState == null) return;
+            if (pawn == null || !pawn.IsValid || pawn.EntitySpottedState == null) return;
 
             if (pawn.EntitySpottedState.Spotted)
             {
+                var wcPlayer = Owner?.GetWarcraftPlayer();
+                if (wcPlayer == null) return;
+
                 //chance to notify
-                if (Warcraft.RollAbilityCheck(Owner.GetWarcraftPlayer().GetAbilityLevel(2)))
+                if (Warcraft.RollAbilityCheck(wcPlayer.GetAbilityLevel(2)))
                 {
                     Owner.PrintToCenter(Localizer["shapeshifter.spotted"]);
                     Owner.EmitSound("UI.PlayerPingUrgent", volume: 0.2f);
@@ -446,7 +580,7 @@ namespace WarcraftPlugin.Classes
         public override void OnFinish() { }
     }
 
-    internal class CloneDecoyEffect(CCSPlayerController owner, float duration, Vector decoyVector) : WarcraftEffect(owner, duration)
+    internal class CloneDecoyEffect(CCSPlayerController owner, float duration, Vector decoyVector) : WarcraftEffect(owner, duration, destroyOnDeath: false)
     {
         private readonly Vector _decoyVector = decoyVector;
         private CPhysicsPropMultiplayer _clone;
@@ -454,45 +588,47 @@ namespace WarcraftPlugin.Classes
 
         public override void OnStart()
         {
+            if (Owner?.IsValid != true)
+            {
+                Destroy();
+                return;
+            }
+
+            var ownerPawn = Owner.PlayerPawn?.Value;
+            if (ownerPawn == null || !ownerPawn.IsValid)
+            {
+                Destroy();
+                return;
+            }
+
+            const string bustModel = "models/generic/bust_02/bust_02_a.vmdl";
             _clone = Warcraft.CreateEntityByNameSafe<CPhysicsPropMultiplayer>("prop_physics_multiplayer");
             if (_clone == null) { Destroy(); return; }
-            _clone.DispatchSpawn();
-            WarcraftPlugin.Instance.AddTimer(0.0f, () =>
+
+            using var debug = DebugTrace.Begin(Owner);
+            _clone.Teleport(_decoyVector.Clone().Add(z: -2), new QAngle(0, ownerPawn.GetEyeAngles().Y, 0), Vector.Zero);
+            _clone.DispatchSpawnWithModel(bustModel, Owner);
+
+            var operation = DebugTrace.Current;
+            WarcraftPlugin.Instance.AddTimer(0.05f, () =>
             {
-                if (!_clone.IsValid) return;
-                const string bustModel = "models/generic/bust_02/bust_02_a.vmdl";
-                WarcraftPlugin.Instance.DebugSetModel("[Shapeshifter] CloneDecoy setup", _clone, bustModel);
-                _clone.SetModel(bustModel);
-
-                WarcraftPlugin.Instance.AddTimer(0.05f, () =>
+                using var resumed = DebugTrace.Resume(operation);
+                if (_clone == null || !_clone.IsValid || Owner?.IsValid != true || !Owner.PawnIsAlive) return;
+                var cloneModel = Owner.PlayerPawn?.Value?.CBodyComponent?.SceneNode?.GetSkeletonInstance()?.ModelState?.ModelName;
+                if (string.IsNullOrEmpty(cloneModel))
                 {
-                    if (!_clone.IsValid || !Owner.IsValid || !Owner.PawnIsAlive) return;
-                    var cloneModel = Owner.PlayerPawn.Value?.CBodyComponent?.SceneNode?.GetSkeletonInstance()?.ModelState?.ModelName;
-                    if (string.IsNullOrEmpty(cloneModel))
-                    {
-                        WarcraftPlugin.Instance.DebugLog("[Shapeshifter] CloneDecoy clone model missing, skipping swap");
-                        return;
-                    }
-                    WarcraftPlugin.Instance.DebugSetModel("[Shapeshifter] CloneDecoy clone", _clone, cloneModel);
-                    _clone.SetModel(cloneModel);
-                });
-            });
-            var ownerPawn = Owner?.PlayerPawn?.Value;
-            if (ownerPawn == null) return;
-
-            _clone.Teleport(_decoyVector.Clone().Add(z: -2), new QAngle(0, ownerPawn.GetEyeAngles().Y, 0), new Vector());
+                    using var failed = DebugTrace.Begin(Owner);
+                    failed.Log(DebugCategory.Models, "shapeshifter.clone", "rejected", "missing_model");
+                    return;
+                }
+                _clone.SetModelTracked(cloneModel, Owner);
+            }, CounterStrikeSharp.API.Modules.Timers.TimerFlags.STOP_ON_MAPCHANGE);
 
             _cloneDebrisHead = Warcraft.CreateEntityByNameSafe<CPhysicsPropMultiplayer>("prop_physics_multiplayer");
             if (_cloneDebrisHead == null) { Destroy(); return; }
-            _cloneDebrisHead.DispatchSpawn();
-            WarcraftPlugin.Instance.AddTimer(0.0f, () =>
-            {
-                if (!_cloneDebrisHead.IsValid) return;
-                const string bustModel = "models/generic/bust_02/bust_02_a.vmdl";
-                WarcraftPlugin.Instance.DebugSetModel("[Shapeshifter] CloneDecoy debris", _cloneDebrisHead, bustModel);
-                _cloneDebrisHead.SetModel(bustModel);
-            });
-            _cloneDebrisHead.Teleport(_decoyVector.Clone().Add(z: 35), new QAngle(), new Vector());
+
+            _cloneDebrisHead.Teleport(_decoyVector.Clone().Add(z: 35), new QAngle(), Vector.Zero);
+            _cloneDebrisHead.DispatchSpawnWithModel(bustModel, Owner);
             _cloneDebrisHead.SetColor(Color.FromArgb(1, 255, 255, 255));
         }
 
@@ -500,12 +636,15 @@ namespace WarcraftPlugin.Classes
         {
             if (_clone != null && !_clone.IsValid && _cloneDebrisHead?.IsValid == true)
             {
-                _cloneDebrisHead?.AcceptInput("Break");
+                _cloneDebrisHead.AcceptInput("Break");
+                Destroy();
+                return;
             }
 
             if (_cloneDebrisHead == null || !_cloneDebrisHead.IsValid)
             {
                 _clone?.RemoveIfValid();
+                Destroy();
             }
         }
 

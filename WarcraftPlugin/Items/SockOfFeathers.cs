@@ -35,8 +35,11 @@ internal class SockOfFeathers : ShopItem
 
         public override void OnFinish()
         {
-            RemoveStateContributions(Owner);
-            RefreshPlayerState(Owner);
+            if (Owner?.IsValid == true)
+            {
+                RemoveStateContributions(Owner);
+                RefreshPlayerState(Owner);
+            }
         }
     }
 }

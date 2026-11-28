@@ -17,6 +17,9 @@ namespace WarcraftPlugin.Menu.WarcraftMenu
                 return;
 
             var plugin = WarcraftPlugin.Instance;
+            if (plugin?.classManager == null)
+                return;
+
             var wcPlayer = player.GetWarcraftPlayer();
             if (wcPlayer == null)
             {
@@ -25,29 +28,42 @@ namespace WarcraftPlugin.Menu.WarcraftMenu
             }
 
             // Create a dictionary for fast lookups by InternalName with case-insensitive comparison
-            var classInfoDict = classInformations?.ToDictionary(
-                x => x.RaceName,
-                x => x,
-                StringComparer.OrdinalIgnoreCase) ?? new Dictionary<string, ClassInformation>(StringComparer.OrdinalIgnoreCase);
-
-            var warcraftClassInformations = new List<WarcraftClassInformation>();
-            foreach (var warcraftClass in plugin.classManager.GetAllClasses())
+            var classInfoDict = new Dictionary<string, ClassInformation>(StringComparer.OrdinalIgnoreCase);
+            if (classInformations != null)
             {
+                foreach (var info in classInformations)
+                {
+                    if (!string.IsNullOrWhiteSpace(info?.RaceName))
+                    {
+                        classInfoDict[info.RaceName] = info;
+                    }
+                }
+            }
+
+            var allClasses = plugin.classManager.GetAllClasses();
+            var warcraftClassInformations = new List<WarcraftClassInformation>(allClasses.Length);
+            foreach (var warcraftClass in allClasses)
+            {
+                if (warcraftClass == null || string.IsNullOrWhiteSpace(warcraftClass.InternalName))
+                    continue;
+
+                var localizedDisplayName = warcraftClass.LocalizedDisplayName;
+
                 // Try to get the class information from the dictionary
                 classInfoDict.TryGetValue(warcraftClass.InternalName, out var classInformation);
 
                 // Add to warcraftClassInformations with classInformation if found
                 warcraftClassInformations.Add(new WarcraftClassInformation()
                 {
-                    DisplayName = warcraftClass?.LocalizedDisplayName,
-                    InternalName = warcraftClass?.InternalName,
+                    DisplayName = localizedDisplayName,
+                    InternalName = warcraftClass.InternalName,
                     CurrentLevel = classInformation != null ? classInformation.CurrentLevel : 0,
                     CurrentXp = classInformation?.CurrentXp ?? 0,
                     DefaultColor = warcraftClass.DefaultColor,
-                    TotalLevelRequired = WarcraftPlugin.Instance.Config.TotalLevelRequired
+                    TotalLevelRequired = plugin.Config.TotalLevelRequired
                     .FirstOrDefault(x => x.Key.Equals(warcraftClass.InternalName, StringComparison.OrdinalIgnoreCase)
                         || x.Key.Equals(warcraftClass.DisplayName, StringComparison.OrdinalIgnoreCase)
-                        || x.Key.Equals(warcraftClass.LocalizedDisplayName, StringComparison.OrdinalIgnoreCase)).Value
+                        || x.Key.Equals(localizedDisplayName, StringComparison.OrdinalIgnoreCase)).Value
                 });
             }
 
@@ -61,11 +77,6 @@ namespace WarcraftPlugin.Menu.WarcraftMenu
                 .ThenBy(x => x.TotalLevelRequired)
                 .ThenBy(x => x.DisplayName))
             {
-                if (!WarcraftPlugin.Instance.classManager.GetAllClasses().Any(x => x.InternalName == warClassInformation.InternalName))
-                {
-                    continue;
-                }
-
                 var levelColor = TransitionToGold(warClassInformation.CurrentLevel / (float)WarcraftPlugin.MaxLevel);
 
                 var isCurrentClass = string.Equals(wcPlayer.className, warClassInformation.InternalName, StringComparison.OrdinalIgnoreCase);
@@ -93,23 +104,26 @@ namespace WarcraftPlugin.Menu.WarcraftMenu
 
                 classMenu.Add(displayString, null, (p, opt) =>
                 {
+                    if (p == null || !p.IsValid)
+                        return;
+
                     if (!isCurrentClass && !isLocked)
                     {
                         p.PlayLocalSound("sounds/buttons/button9.vsnd");
-                        MenuManager.CloseMenu(player);
+                        MenuManager.CloseMenu(p);
 
-                        if (!player.IsValid)
+                        if (!p.IsValid)
                             return;
 
-                        var innerPlayer = player.GetWarcraftPlayer();
+                        var innerPlayer = p.GetWarcraftPlayer();
                         if (innerPlayer == null)
                         {
-                            player.PrintToChat($" {ChatColors.Red}Error: Player data not loaded.");
+                            p.PrintToChat($" {ChatColors.Red}Error: Player data not loaded.");
                             return;
                         }
 
                         innerPlayer.QueueClassChange(classInternalName);
-                        player.PrintToChat($" {plugin.Localizer["class.pending.change", warClassInformation.DisplayName]}");
+                        p.PrintToChat($" {plugin.Localizer["class.pending.change", warClassInformation.DisplayName]}");
                     }
                     else
                     {

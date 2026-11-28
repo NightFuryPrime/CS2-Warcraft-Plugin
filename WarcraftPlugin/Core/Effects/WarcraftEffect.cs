@@ -3,6 +3,7 @@ using Microsoft.Extensions.Localization;
 using System;
 
 using WarcraftPlugin.Core;
+using WarcraftPlugin.Diagnostics;
 using WarcraftPlugin.Helpers;
 
 namespace WarcraftPlugin.Core.Effects
@@ -28,6 +29,9 @@ namespace WarcraftPlugin.Core.Effects
             bool destroyOnSpawn = true, bool finishOnDestroy = true, float onTickInterval = 0.25f)
     {
         private string _stateContributionKeyPrefix;
+        internal bool IsRemoved { get; set; }
+        internal DebugTrace.Operation DebugOperation { get; set; }
+        internal virtual bool IsOwnerActiveForTick => Owner?.IsValid == true;
 
         /// <summary>
         /// Gets the player controller that owns this effect.
@@ -72,7 +76,7 @@ namespace WarcraftPlugin.Core.Effects
                        (destroyOnDisconnect ? EffectDestroyFlags.OnDisconnect : 0) |
                        (destroyOnSpawn ? EffectDestroyFlags.OnSpawn : 0);
 
-        public readonly IStringLocalizer Localizer = WarcraftPlugin.Instance.Localizer;
+        public readonly IStringLocalizer Localizer = WarcraftPlugin.Instance?.Localizer;
 
         /// <summary>
         /// Called when the effect starts.
@@ -96,8 +100,8 @@ namespace WarcraftPlugin.Core.Effects
         /// <returns>True if the effect should be destroyed; otherwise, false.</returns>
         public bool ShouldDestroy(EffectDestroyFlags condition) => (DestroyFlags & condition) != 0;
 
-        public void Destroy() => WarcraftPlugin.Instance.EffectManager.DestroyEffect(this);
-        public void Start() => WarcraftPlugin.Instance.EffectManager.AddEffect(this);
+        public void Destroy() => WarcraftPlugin.Instance?.EffectManager?.DestroyEffect(this);
+        public void Start() => WarcraftPlugin.Instance?.EffectManager?.AddEffect(this);
 
         protected bool TryGetAliveOwnerPawn(out CCSPlayerPawn pawn) => Owner.TryGetAlivePawn(out pawn);
 

@@ -79,28 +79,40 @@ namespace WarcraftPlugin.Core
 
         internal static bool IsAvailable(WarcraftPlayer player, int abilityIndex)
         {
+            if (player == null || abilityIndex < 0 || abilityIndex >= player.AbilityCooldowns.Count)
+                return false;
+
             return player.AbilityCooldowns[abilityIndex] <= 0;
         }
 
         internal static float Remaining(WarcraftPlayer player, int abilityIndex)
         {
-            return player.AbilityCooldowns[abilityIndex];
+            if (player == null || abilityIndex < 0 || abilityIndex >= player.AbilityCooldowns.Count)
+                return 0f;
+
+            return MathF.Max(0f, player.AbilityCooldowns[abilityIndex]);
         }
 
         internal static void StartCooldown(WarcraftPlayer player, int abilityIndex, float abilityCooldown)
         {
+            if (player == null || abilityIndex < 0 || abilityIndex >= player.AbilityCooldowns.Count)
+                return;
+
             player.AbilityCooldowns[abilityIndex] = abilityCooldown;
-            WarcraftPlugin.Instance.CooldownManager.RegisterPlayer(player);
+            WarcraftPlugin.Instance?.CooldownManager?.RegisterPlayer(player);
         }
 
         internal static void ResetCooldowns(WarcraftPlayer player)
         {
+            if (player == null)
+                return;
+
             for (int abilityIndex = 0; abilityIndex < player.AbilityCooldowns.Count; abilityIndex++)
             {
                 player.AbilityCooldowns[abilityIndex] = 0;
             }
 
-            WarcraftPlugin.Instance.CooldownManager.UnregisterPlayer(player);
+            WarcraftPlugin.Instance?.CooldownManager?.UnregisterPlayer(player);
         }
 
         internal static void Clear(WarcraftPlayer player)
@@ -114,12 +126,16 @@ namespace WarcraftPlugin.Core
         private static void PlayEffects(WarcraftPlayer wcplayer, int abilityIndex)
         {
             var player = wcplayer?.GetPlayer();
-            var warcraftClass = wcplayer?.GetClass();
-            var ability = warcraftClass?.GetAbility(abilityIndex);
-
-            if (player == null || !player.IsValid || ability == null)
+            if (player == null || !player.IsValid)
             {
                 WarcraftPlugin.Instance?.CooldownManager?.UnregisterPlayer(wcplayer);
+                return;
+            }
+
+            var warcraftClass = wcplayer?.GetClass();
+            var ability = warcraftClass?.GetAbility(abilityIndex);
+            if (ability == null)
+            {
                 return;
             }
 

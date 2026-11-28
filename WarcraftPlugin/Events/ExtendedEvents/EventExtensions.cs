@@ -11,36 +11,42 @@ namespace WarcraftPlugin.Events.ExtendedEvents
         /// <summary>
         /// Inflicts bonus damage to the player.
         /// </summary>
-        /// <param name="damageHealth">The amount of damage to inflict.</param>
-        /// <param name="damageArmor">The amount of armor damage to inflict.</param>
-        /// <param name="killFeedIcon">Optional kill feed icon to display if the bonus damage results in a kill.</param>
-        /// <param name="forceClientUpdate">Force client UI to update new health values.</param>
         public static void AddBonusDamage(this EventPlayerHurtOther @event, int damageHealth, int damageArmor = 0, KillFeedIcon? killFeedIcon = null, string abilityName = null)
         {
+            if (damageHealth <= 0 && damageArmor <= 0)
+                return;
+
             var victim = @event.Userid;
             var attacker = @event.Attacker;
             var victimPawn = victim?.PlayerPawn?.Value;
             if (victim != null && victim.IsAlive() && victimPawn != null && victimPawn.IsValid)
             {
                 var projectedHealth = victimPawn.Health - damageHealth;
-                if (projectedHealth <= 0)
+                if (projectedHealth <= 0 && damageHealth > 0)
                 {
                     if (damageArmor > 0)
                     {
                         victimPawn.ArmorValue = Math.Max(0, victimPawn.ArmorValue - damageArmor);
-                        Utilities.SetStateChanged(victimPawn, "CCSPlayerPawn", "m_ArmorValue");
+                        Warcraft.SafeSetStateChanged(victimPawn, "CCSPlayerPawn", "m_ArmorValue");
                     }
 
-                    victim.TakeDamage(damageHealth, attacker, killFeedIcon, abilityName: abilityName);
+                    victim.TakeDamage(damageHealth, attacker, killFeedIcon, abilityName: abilityName, damageKind: DamageKind.AbilityDirect);
                     return;
                 }
 
-                victimPawn.Health = projectedHealth;
-                victimPawn.ArmorValue = Math.Max(0, victimPawn.ArmorValue - damageArmor);
-                Utilities.SetStateChanged(victimPawn, "CBaseEntity", "m_iHealth");
-                Utilities.SetStateChanged(victimPawn, "CCSPlayerPawn", "m_ArmorValue");
-                @event.DmgHealth += damageHealth;
-                @event.DmgArmor += damageArmor;
+                if (damageHealth > 0)
+                {
+                    victimPawn.Health = projectedHealth;
+                    Warcraft.SafeSetStateChanged(victimPawn, "CBaseEntity", "m_iHealth");
+                    @event.DmgHealth += damageHealth;
+                }
+
+                if (damageArmor > 0)
+                {
+                    victimPawn.ArmorValue = Math.Max(0, victimPawn.ArmorValue - damageArmor);
+                    Warcraft.SafeSetStateChanged(victimPawn, "CCSPlayerPawn", "m_ArmorValue");
+                    @event.DmgArmor += damageArmor;
+                }
 
                 var attackerClass = attacker?.GetWarcraftPlayer()?.GetClass();
                 if (killFeedIcon != null)
@@ -53,37 +59,51 @@ namespace WarcraftPlugin.Events.ExtendedEvents
 
                 if (damageHealth > 0)
                 {
-                    attacker?.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.health.attacker", damageHealth, abilityName]}");
-                    victim?.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.health.victim", damageHealth, abilityName]}");
+                    if (attacker?.IsValid == true)
+                        attacker.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.health.attacker", damageHealth, abilityName]}");
+                    if (victim.IsValid)
+                        victim.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.health.victim", damageHealth, abilityName]}");
                 }
 
                 if (damageArmor > 0)
                 {
-                    attacker?.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.armor.attacker", damageArmor, abilityName]}");
-                    victim?.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.armor.victim", damageArmor, abilityName]}");
+                    if (attacker?.IsValid == true)
+                        attacker.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.armor.attacker", damageArmor, abilityName]}");
+                    if (victim.IsValid)
+                        victim.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.armor.victim", damageArmor, abilityName]}");
                 }
             }
         }
 
         /// <summary>
-        /// Ignores all incoming damage to the player. Only works if the event is coming from Hookmode.Pre
+        /// Ignores incoming damage to a still-alive player, clamped safely to MaxHealth so uncapped DmgHealth never overheals or resurrects.
         /// </summary>
-        /// <param name="damageHealth">Optional amount of health damage to ignore.</param>
-        /// <param name="damageArmor">Optional amount of armor damage to ignore.</param>
         public static void IgnoreDamage(this EventPlayerHurt @event, int? healthDamageToIgnore = null, int? armorDamageToIgnore = null)
         {
             var victim = @event.Userid;
-            var victimPawn = victim?.PlayerPawn?.Value;
-            if (victim != null && victim.IsValid && victimPawn != null && victimPawn.IsValid)
+            if (victim == null || !victim.IsValid || !victim.PawnIsAlive)
+                return;
+
+            var victimPawn = victim.PlayerPawn?.Value;
+            if (victimPawn == null || !victimPawn.IsValid || victimPawn.Health <= 0)
+                return;
+
+            int ignoredHealthDamage = Math.Clamp(healthDamageToIgnore ?? @event.DmgHealth, 0, Math.Max(0, @event.DmgHealth));
+            int ignoredArmorDamage = Math.Clamp(armorDamageToIgnore ?? @event.DmgArmor, 0, Math.Max(0, @event.DmgArmor));
+
+            if (ignoredHealthDamage > 0)
             {
-                int ignoredHealthDamage = Math.Clamp(healthDamageToIgnore ?? @event.DmgHealth, 0, @event.DmgHealth);
-                int ignoredArmorDamage = Math.Clamp(armorDamageToIgnore ?? @event.DmgArmor, 0, @event.DmgArmor);
-                victimPawn.Health += ignoredHealthDamage;
-                victimPawn.ArmorValue += ignoredArmorDamage;
-                Utilities.SetStateChanged(victimPawn, "CBaseEntity", "m_iHealth");
-                Utilities.SetStateChanged(victimPawn, "CCSPlayerPawn", "m_ArmorValue");
-                @event.DmgHealth -= ignoredHealthDamage;
-                @event.DmgArmor -= ignoredArmorDamage;
+                var maxHealth = Math.Max(100, victimPawn.MaxHealth);
+                victimPawn.Health = Math.Min(maxHealth, victimPawn.Health + ignoredHealthDamage);
+                Warcraft.SafeSetStateChanged(victimPawn, "CBaseEntity", "m_iHealth");
+                @event.DmgHealth = Math.Max(0, @event.DmgHealth - ignoredHealthDamage);
+            }
+
+            if (ignoredArmorDamage > 0)
+            {
+                victimPawn.ArmorValue = Math.Min(200, victimPawn.ArmorValue + ignoredArmorDamage);
+                Warcraft.SafeSetStateChanged(victimPawn, "CCSPlayerPawn", "m_ArmorValue");
+                @event.DmgArmor = Math.Max(0, @event.DmgArmor - ignoredArmorDamage);
             }
         }
     }

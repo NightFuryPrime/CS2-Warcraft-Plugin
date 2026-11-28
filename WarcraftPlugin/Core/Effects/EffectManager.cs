@@ -11,6 +11,8 @@ namespace WarcraftPlugin.Core.Effects
     public class EffectManager : IDisposable
     {
         private readonly List<WarcraftEffect> _effects = [];
+        private readonly List<WarcraftEffect> _tickScratch = [];
+        private readonly List<WarcraftEffect> _destroyScratch = [];
         public static readonly float _tickRate = Server.TickInterval; // Lowest possible interval.
         private bool _initialized;
         private bool _disposed;
@@ -31,59 +33,70 @@ namespace WarcraftPlugin.Core.Effects
             if (effect == null || _disposed)
                 return;
 
+            effect.IsRemoved = false;
             _effects.Add(effect);
-            if (!TryRun(effect, static e => e.OnStart(), nameof(WarcraftEffect.OnStart)))
+            using var debug = DebugTrace.Begin(effect.Owner);
+            effect.DebugOperation = debug.Operation;
+            var started = TryRun(effect, static e => e.OnStart(), nameof(WarcraftEffect.OnStart));
+            if (debug.Includes(DebugCategory.Gameplay))
+                debug.Log(DebugCategory.Gameplay, "effect.start", started ? "returned" : "failed",
+                    started ? "on_start_returned" : "on_start_exception",
+                    new(EntityType: effect.GetType().Name, Amount: effect.Duration));
+            if (!started)
             {
-                _effects.Remove(effect);
+                RemoveEffect(effect, finish: effect.FinishOnDestroy);
             }
         }
 
-        private void EffectTick()
+        internal void EffectTick()
         {
             using var measurement = WarcraftPlugin.Instance?.PerformanceDiagnostics?.Measure(PerformanceMetric.EffectTick) ?? default;
+            DerivedPlayerStateManager.MaintainActiveStates();
             if (_effects.Count == 0)
                 return;
 
-            for (int i = _effects.Count - 1; i >= 0;)
-            {
-                if (i >= _effects.Count)
-                {
-                    i = _effects.Count - 1;
-                    continue;
-                }
+            _tickScratch.Clear();
+            _tickScratch.AddRange(_effects);
 
-                var effect = _effects[i];
-                if (effect?.Owner?.IsValid != true)
+            for (int i = 0; i < _tickScratch.Count; i++)
+            {
+                var effect = _tickScratch[i];
+                if (effect == null || effect.IsRemoved)
+                    continue;
+
+                if (!effect.IsOwnerActiveForTick)
                 {
-                    RemoveAt(i, finish: effect?.FinishOnDestroy == true);
-                    i--;
+                    RemoveEffect(effect, finish: effect.FinishOnDestroy);
                     continue;
                 }
 
                 effect.RemainingDuration -= _tickRate;
+                var elapsedTime = MathF.Max(0f, effect.Duration - MathF.Max(0f, effect.RemainingDuration));
 
-                if (effect.RemainingDuration <= 0)
+                if (effect.TickEnabled && elapsedTime - effect.LastTick >= effect.OnTickInterval - 0.0001f)
                 {
-                    RemoveAt(i, finish: true);
-                    i--;
-                    continue;
-                }
-
-                var elapsedTime = effect.Duration - effect.RemainingDuration;
-                if (effect.TickEnabled && elapsedTime - effect.LastTick >= effect.OnTickInterval)
-                {
+                    var prevLastTick = effect.LastTick;
+                    using var resumed = DebugTrace.Resume(effect.DebugOperation);
                     if (!TryRun(effect, static e => e.OnTick(), nameof(WarcraftEffect.OnTick)))
                     {
-                        RemoveAt(i, finish: effect.FinishOnDestroy);
-                        i--;
+                        RemoveEffect(effect, finish: effect.FinishOnDestroy);
                         continue;
                     }
 
-                    effect.LastTick = elapsedTime;
+                    // Preserve any explicit LastTick reset performed inside OnTick (e.g., cooldown/timer reset).
+                    if (!effect.IsRemoved && Math.Abs(effect.LastTick - prevLastTick) < 0.00001f)
+                    {
+                        effect.LastTick = elapsedTime;
+                    }
                 }
 
-                i--;
+                if (!effect.IsRemoved && effect.RemainingDuration <= 0f)
+                {
+                    RemoveEffect(effect, finish: true);
+                }
             }
+
+            _tickScratch.Clear();
         }
 
         public List<WarcraftEffect> GetEffects()
@@ -106,55 +119,82 @@ namespace WarcraftPlugin.Core.Effects
 
         internal void DestroyEffects(IntPtr ownerHandle, EffectDestroyFlags flag)
         {
-            if (ownerHandle == IntPtr.Zero)
+            if (ownerHandle == IntPtr.Zero || _effects.Count == 0)
                 return;
 
+            _destroyScratch.Clear();
             for (int i = _effects.Count - 1; i >= 0; i--)
             {
                 var effect = _effects[i];
                 if (effect.Owner?.Handle == ownerHandle && effect.ShouldDestroy(flag))
                 {
-                    RemoveAt(i, effect.FinishOnDestroy);
+                    _destroyScratch.Add(effect);
                 }
             }
+
+            for (int i = 0; i < _destroyScratch.Count; i++)
+            {
+                var effect = _destroyScratch[i];
+                if (!effect.IsRemoved)
+                    RemoveEffect(effect, effect.FinishOnDestroy);
+            }
+
+            _destroyScratch.Clear();
         }
 
         internal void DestroyEffect(WarcraftEffect effect)
         {
-            var index = _effects.IndexOf(effect);
-            if (index >= 0)
-            {
-                RemoveAt(index, effect.FinishOnDestroy);
-            }
+            if (effect == null || effect.IsRemoved)
+                return;
+
+            RemoveEffect(effect, effect.FinishOnDestroy);
         }
 
         internal void DestroyAllEffects(bool finishEffects = true)
         {
-            if (finishEffects)
-            {
-                for (int i = _effects.Count - 1; i >= 0; i--)
-                {
-                    RemoveAt(i, finish: true);
-                }
+            if (_effects.Count == 0)
+                return;
 
+            if (!finishEffects)
+            {
+                for (int i = 0; i < _effects.Count; i++)
+                    _effects[i].IsRemoved = true;
+                _effects.Clear();
                 return;
             }
 
-            _effects.Clear();
+            _destroyScratch.Clear();
+            for (int i = _effects.Count - 1; i >= 0; i--)
+                _destroyScratch.Add(_effects[i]);
+
+            for (int i = 0; i < _destroyScratch.Count; i++)
+            {
+                var effect = _destroyScratch[i];
+                if (!effect.IsRemoved)
+                    RemoveEffect(effect, finish: true);
+            }
+
+            _destroyScratch.Clear();
         }
 
-        private void RemoveAt(int index, bool finish)
+        private void RemoveEffect(WarcraftEffect effect, bool finish)
         {
-            if (index < 0 || index >= _effects.Count)
+            if (effect == null || effect.IsRemoved)
                 return;
 
-            var effect = _effects[index];
+            effect.IsRemoved = true;
+            _effects.Remove(effect);
+
+            using var resumed = DebugTrace.Resume(effect.DebugOperation);
+            using var debug = DebugTrace.Begin(effect.Owner);
+            if (debug.Includes(DebugCategory.Gameplay))
+                debug.Log(DebugCategory.Gameplay, "effect.end", "removed",
+                    effect.RemainingDuration <= 0 ? "expired" : "cleanup", new(EntityType: effect.GetType().Name));
+            effect.DebugOperation = default;
             if (finish)
             {
                 TryRun(effect, static e => e.OnFinish(), nameof(WarcraftEffect.OnFinish));
             }
-
-            _effects.RemoveAt(index);
         }
 
         private static bool TryRun(WarcraftEffect effect, Action<WarcraftEffect> action, string operation)

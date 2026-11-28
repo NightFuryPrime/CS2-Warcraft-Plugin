@@ -12,51 +12,197 @@ using g3;
 using System.Collections.Generic;
 using WarcraftPlugin.Models;
 using CounterStrikeSharp.API.Modules.UserMessages;
+using CounterStrikeSharp.API.Modules.Timers;
 using System.Text.RegularExpressions;
 using System.Reflection;
+using System.Linq.Expressions;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using WarcraftPlugin.Diagnostics;
 
 namespace WarcraftPlugin.Helpers
 {
+    public enum DamageKind
+    {
+        Weapon = 0,
+        AbilityDirect = 1,
+        DamageOverTime = 2,
+        Reflected = 3,
+        Cleave = 4
+    }
+
     /// <summary>
     /// The Warcraft class provides various utility methods for interacting with the game environment,
     /// including drawing laser beams, spawning particles and explosions, manipulating player attributes,
     /// and performing geometric calculations.
     /// </summary>
-    public static class Warcraft
+    public static partial class Warcraft
     {
-        private static readonly Func<CCSPlayerPawn, QAngle> EyeAnglesResolver = ResolveEyeAnglesGetter();
-        private static readonly Action<CBasePlayerPawn, CTakeDamageInfo> TakeDamageInvoker = ResolveTakeDamageInvoker();
+        private readonly record struct PendingScriptedHurt(
+            long Token,
+            nint AttackerHandle,
+            nint VictimHandle,
+            float TickTime,
+            DamageKind Kind);
+
+        internal readonly struct ScriptedHurtDispatchScope : IDisposable
+        {
+            private readonly DamageKind? _previous;
+            private readonly bool _active;
+
+            internal ScriptedHurtDispatchScope(DamageKind? previous, DamageKind current)
+            {
+                _previous = previous;
+                _active = true;
+                _activeDispatchDamageKind = current;
+            }
+
+            public void Dispose()
+            {
+                if (_active)
+                {
+                    _activeDispatchDamageKind = _previous;
+                }
+            }
+        }
+
+        [ThreadStatic]
+        private static DamageKind? _activeScriptedDamageKind;
+        [ThreadStatic]
+        private static DamageKind? _activeDispatchDamageKind;
+        [ThreadStatic]
+        private static bool _scriptedDamageBlockedByPreHook;
+        [ThreadStatic]
+        private static List<PendingScriptedHurt> _pendingScriptedHurts;
+        [ThreadStatic]
+        private static long _nextScriptedHurtToken;
+        private static int _cachedTakeDamageInfoSize;
+
+        internal static DamageKind? ActiveScriptedDamageKind => _activeScriptedDamageKind ?? _activeDispatchDamageKind;
+        internal static bool SuppressesWeaponOnHitProcs =>
+            ActiveScriptedDamageKind is DamageKind.DamageOverTime or DamageKind.Reflected or DamageKind.Cleave;
+        internal static void MarkScriptedDamageBlocked() => _scriptedDamageBlockedByPreHook = true;
+
+        internal static long EnqueuePendingScriptedHurt(nint attackerHandle, nint victimHandle, float tickTime, DamageKind kind)
+        {
+            var queue = _pendingScriptedHurts ??= new List<PendingScriptedHurt>(4);
+            for (int i = queue.Count - 1; i >= 0; i--)
+            {
+                if (MathF.Abs(queue[i].TickTime - tickTime) > 0.10f)
+                {
+                    queue.RemoveAt(i);
+                }
+            }
+
+            var token = ++_nextScriptedHurtToken;
+            queue.Add(new PendingScriptedHurt(token, attackerHandle, victimHandle, tickTime, kind));
+            return token;
+        }
+
+        internal static void CancelPendingScriptedHurt(long token)
+        {
+            var queue = _pendingScriptedHurts;
+            if (queue == null || queue.Count == 0)
+                return;
+
+            for (int i = queue.Count - 1; i >= 0; i--)
+            {
+                if (queue[i].Token == token)
+                {
+                    queue.RemoveAt(i);
+                    return;
+                }
+            }
+        }
+
+        internal static ScriptedHurtDispatchScope TryBeginScriptedHurtDispatch(nint attackerHandle, nint victimHandle, float tickTime)
+        {
+            var queue = _pendingScriptedHurts;
+            if (queue != null && queue.Count > 0)
+            {
+                for (int i = queue.Count - 1; i >= 0; i--)
+                {
+                    if (MathF.Abs(queue[i].TickTime - tickTime) > 0.10f)
+                    {
+                        queue.RemoveAt(i);
+                    }
+                }
+            }
+
+            if (_activeScriptedDamageKind.HasValue)
+            {
+                if (queue != null)
+                {
+                    for (int i = 0; i < queue.Count; i++)
+                    {
+                        if (queue[i].VictimHandle == victimHandle &&
+                            (queue[i].AttackerHandle == attackerHandle || attackerHandle == nint.Zero))
+                        {
+                            queue.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+
+                return new ScriptedHurtDispatchScope(_activeDispatchDamageKind, _activeScriptedDamageKind.Value);
+            }
+
+            if (queue != null)
+            {
+                for (int i = 0; i < queue.Count; i++)
+                {
+                    if (queue[i].VictimHandle == victimHandle &&
+                        (queue[i].AttackerHandle == attackerHandle || attackerHandle == nint.Zero))
+                    {
+                        var kind = queue[i].Kind;
+                        queue.RemoveAt(i);
+                        return new ScriptedHurtDispatchScope(_activeDispatchDamageKind, kind);
+                    }
+                }
+            }
+
+            return default;
+        }
+
+        private static readonly Lazy<Func<CCSPlayerPawn, QAngle>> EyeAnglesResolver = new(ResolveEyeAnglesGetter);
+        private static readonly Lazy<Action<CBasePlayerPawn, CTakeDamageInfo>> TakeDamageInvoker = new(ResolveTakeDamageInvoker);
 
         private static Action<CBasePlayerPawn, CTakeDamageInfo> ResolveTakeDamageInvoker()
         {
-            var vfType = typeof(VirtualFunctions);
-            string[] candidates =
-            [
-                "CBaseEntity_TakeDamageOld",
-                "CBaseEntity_TakeDamage",
-            ];
-
-            foreach (var baseName in candidates)
+            try
             {
-                var directField = vfType.GetField(baseName, BindingFlags.Public | BindingFlags.Static);
-                if (directField?.GetValue(null) is Delegate directDelegate)
-                {
-                    var method = directDelegate.Method;
-                    var target = directDelegate.Target;
-                    return BuildTakeDamageInvoker(target, method);
-                }
+                var vfType = typeof(VirtualFunctions);
+                string[] candidates =
+                [
+                    "CBaseEntity_TakeDamageOld",
+                    "CBaseEntity_TakeDamage",
+                ];
 
-                var funcField = vfType.GetField($"{baseName}Func", BindingFlags.Public | BindingFlags.Static);
-                var funcValue = funcField?.GetValue(null);
-                if (funcValue != null)
+                foreach (var baseName in candidates)
                 {
-                    var invoke = funcValue.GetType().GetMethod("Invoke", BindingFlags.Public | BindingFlags.Instance);
-                    if (invoke != null)
+                    var directField = vfType.GetField(baseName, BindingFlags.Public | BindingFlags.Static);
+                    if (directField?.GetValue(null) is Delegate directDelegate)
                     {
-                        return BuildTakeDamageInvoker(funcValue, invoke);
+                        var method = directDelegate.Method;
+                        var target = directDelegate.Target;
+                        return BuildTakeDamageInvoker(target, method);
+                    }
+
+                    var funcField = vfType.GetField($"{baseName}Func", BindingFlags.Public | BindingFlags.Static);
+                    var funcValue = funcField?.GetValue(null);
+                    if (funcValue != null)
+                    {
+                        var invoke = funcValue.GetType().GetMethod("Invoke", BindingFlags.Public | BindingFlags.Instance);
+                        if (invoke != null)
+                        {
+                            return BuildTakeDamageInvoker(funcValue, invoke);
+                        }
                     }
                 }
+            }
+            catch (Exception ex)
+            {
+                PersistentLogger.Warn(nameof(Warcraft), $"Failed to resolve TakeDamage virtual function ({ex.Message}); falling back to direct health adjustment.");
+                return (_, _) => { };
             }
 
             Console.WriteLine("[Warcraft] Warning: unable to resolve TakeDamage virtual function; scripted damage effects disabled.");
@@ -71,40 +217,75 @@ namespace WarcraftPlugin.Helpers
 
             var parameters = method.GetParameters();
 
-            return (pawn, info) =>
+            try
             {
-                if (pawn == null)
-                    return;
+                var pawnParam = Expression.Parameter(typeof(CBasePlayerPawn), "pawn");
+                var infoParam = Expression.Parameter(typeof(CTakeDamageInfo), "info");
+                var callArgs = new Expression[parameters.Length];
 
-                var args = new object[parameters.Length];
                 for (int i = 0; i < parameters.Length; i++)
                 {
                     var paramType = parameters[i].ParameterType;
+                    if (paramType.IsByRef)
+                        throw new NotSupportedException("ByRef parameter requires fallback invoker.");
 
-                    if (paramType.IsInstanceOfType(pawn))
+                    if (paramType.IsAssignableFrom(typeof(CBasePlayerPawn)) ||
+                        typeof(CBaseEntity).IsAssignableFrom(paramType) ||
+                        typeof(CEntityInstance).IsAssignableFrom(paramType))
                     {
-                        args[i] = pawn;
+                        callArgs[i] = Expression.Convert(pawnParam, paramType);
                     }
-                    else if (typeof(CBaseEntity).IsAssignableFrom(paramType) || typeof(CEntityInstance).IsAssignableFrom(paramType))
+                    else if (paramType.IsAssignableFrom(typeof(CTakeDamageInfo)))
                     {
-                        args[i] = pawn;
-                    }
-                    else if (info != null && paramType.IsInstanceOfType(info))
-                    {
-                        args[i] = info;
-                    }
-                    else if (info != null && paramType.IsAssignableFrom(typeof(CTakeDamageInfo)))
-                    {
-                        args[i] = info;
+                        callArgs[i] = Expression.Convert(infoParam, paramType);
                     }
                     else
                     {
-                        args[i] = paramType.IsValueType ? Activator.CreateInstance(paramType) : null;
+                        callArgs[i] = Expression.Default(paramType);
                     }
                 }
 
-                method.Invoke(target, args);
-            };
+                var instanceExpr = method.IsStatic ? null : Expression.Constant(target);
+                var callExpr = Expression.Call(instanceExpr, method, callArgs);
+                var compiled = Expression.Lambda<Action<CBasePlayerPawn, CTakeDamageInfo>>(callExpr, pawnParam, infoParam).Compile();
+                return (pawn, info) =>
+                {
+                    if (pawn == null || info == null)
+                        return;
+                    compiled(pawn, info);
+                };
+            }
+            catch
+            {
+                return (pawn, info) =>
+                {
+                    if (pawn == null)
+                        return;
+
+                    var args = new object[parameters.Length];
+                    for (int i = 0; i < parameters.Length; i++)
+                    {
+                        var paramType = parameters[i].ParameterType;
+
+                        if (paramType.IsInstanceOfType(pawn) ||
+                            typeof(CBaseEntity).IsAssignableFrom(paramType) ||
+                            typeof(CEntityInstance).IsAssignableFrom(paramType))
+                        {
+                            args[i] = pawn;
+                        }
+                        else if (info != null && (paramType.IsInstanceOfType(info) || paramType.IsAssignableFrom(typeof(CTakeDamageInfo))))
+                        {
+                            args[i] = info;
+                        }
+                        else
+                        {
+                            args[i] = paramType.IsValueType ? Activator.CreateInstance(paramType) : null;
+                        }
+                    }
+
+                    method.Invoke(target, args);
+                };
+            }
         }
 
         private static Func<CCSPlayerPawn, QAngle> ResolveEyeAnglesGetter()
@@ -116,27 +297,17 @@ namespace WarcraftPlugin.Helpers
                 var pawnType = typeof(CCSPlayerPawnBase);
 
                 var eyeAnglesProp = pawnType.GetProperty("EyeAngles", BindingFlags.Public | BindingFlags.Instance);
-                if (eyeAnglesProp != null)
+                if (eyeAnglesProp?.GetMethod != null && typeof(QAngle).IsAssignableFrom(eyeAnglesProp.PropertyType))
                 {
-                    return pawn =>
-                    {
-                        if (pawn == null) return new QAngle();
-                        if (eyeAnglesProp.GetValue(pawn) is QAngle qAngle)
-                            return qAngle;
-                        return pawn.AbsRotation;
-                    };
+                    var getter = (Func<CCSPlayerPawnBase, QAngle>)Delegate.CreateDelegate(typeof(Func<CCSPlayerPawnBase, QAngle>), eyeAnglesProp.GetMethod);
+                    return pawn => pawn == null ? new QAngle() : (getter(pawn) ?? pawn.AbsRotation);
                 }
 
                 var eyeRotationProp = pawnType.GetProperty("EyeRotation", BindingFlags.Public | BindingFlags.Instance);
-                if (eyeRotationProp != null)
+                if (eyeRotationProp?.GetMethod != null && typeof(QAngle).IsAssignableFrom(eyeRotationProp.PropertyType))
                 {
-                    return pawn =>
-                    {
-                        if (pawn == null) return new QAngle();
-                        if (eyeRotationProp.GetValue(pawn) is QAngle qAngle)
-                            return qAngle;
-                        return pawn.AbsRotation;
-                    };
+                    var getter = (Func<CCSPlayerPawnBase, QAngle>)Delegate.CreateDelegate(typeof(Func<CCSPlayerPawnBase, QAngle>), eyeRotationProp.GetMethod);
+                    return pawn => pawn == null ? new QAngle() : (getter(pawn) ?? pawn.AbsRotation);
                 }
             }
             catch (Exception ex)
@@ -170,7 +341,7 @@ namespace WarcraftPlugin.Helpers
             beam.EndPos.Y = endPos.Y;
             beam.EndPos.Z = endPos.Z;
             beam.DispatchSpawn();
-            WarcraftPlugin.Instance.AddTimer(duration, () => beam.RemoveIfValid());
+            WarcraftPlugin.Instance.AddTimer(duration, () => beam.RemoveIfValid(), TimerFlags.STOP_ON_MAPCHANGE);
             return beam;
         }
 
@@ -192,7 +363,7 @@ namespace WarcraftPlugin.Helpers
             if (pawn == null) return new QAngle();
             try
             {
-                return EyeAnglesResolver(pawn) ?? pawn.AbsRotation;
+                return EyeAnglesResolver.Value(pawn) ?? pawn.AbsRotation;
             }
             catch
             {
@@ -230,17 +401,17 @@ namespace WarcraftPlugin.Helpers
         public static bool TryGetPawn(this CCSPlayerController player, out CCSPlayerPawn pawn)
         {
             pawn = null;
-            if (player == null)
+            if (player == null || !player.IsValid)
                 return false;
 
             pawn = player.PlayerPawn?.Value;
-            return player?.IsValid == true && pawn != null && pawn.IsValid;
+            return pawn != null && pawn.IsValid;
         }
 
         public static bool TryGetAlivePawn(this CCSPlayerController player, out CCSPlayerPawn pawn)
         {
             pawn = null;
-            return player?.PawnIsAlive == true && player.TryGetPawn(out pawn);
+            return player != null && player.IsValid && player.PawnIsAlive && player.TryGetPawn(out pawn);
         }
 
         public static bool TryGetActiveWeapon(this CCSPlayerController player, out CBasePlayerWeapon activeWeapon)
@@ -274,7 +445,7 @@ namespace WarcraftPlugin.Helpers
             particle.StartActive = true;
             particle.DispatchSpawn();
 
-            WarcraftPlugin.Instance.AddTimer(duration, () => particle?.RemoveIfValid());
+            WarcraftPlugin.Instance.AddTimer(duration, () => particle?.RemoveIfValid(), TimerFlags.STOP_ON_MAPCHANGE);
 
             return particle;
         }
@@ -291,15 +462,15 @@ namespace WarcraftPlugin.Helpers
         {
             var heProjectile = CreateEntityByNameSafe<CHEGrenadeProjectile>("hegrenade_projectile");
             if (heProjectile == null) return;
-            pos.Z += 10;
+            var spawnPos = pos.Clone().Add(z: 10);
             heProjectile.TicksAtZeroVelocity = 100;
             heProjectile.Damage = damage;
             heProjectile.DmgRadius = radius;
-            heProjectile.Teleport(pos, new QAngle(), new Vector(0, 0, -10));
+            heProjectile.Teleport(spawnPos, new QAngle(), new Vector(0, 0, -10));
             heProjectile.DispatchSpawn();
 
             var attackerPawn = attacker?.PlayerPawn?.Value;
-            if (attackerPawn != null)
+            if (attackerPawn != null && attackerPawn.IsValid)
             {
                 heProjectile.AcceptInput("InitializeSpawnFromWorld", attackerPawn, attackerPawn, "");
                 Schema.SetSchemaValue(heProjectile.Handle, "CBaseGrenade", "m_hThrower", attacker.PlayerPawn.Raw); //Fixes killfeed
@@ -330,10 +501,10 @@ namespace WarcraftPlugin.Helpers
                 return null;
             }
 
-            pos.Z += 5;
-            smokeProjectile.Teleport(pos, new QAngle(), Vector.Zero);
+            var spawnPos = pos.Clone().Add(z: 5);
+            smokeProjectile.Teleport(spawnPos, new QAngle(), Vector.Zero);
 
-            if (attacker != null)
+            if (attacker != null && attacker.IsValid)
             {
                 if (attacker.Controller?.Value is CCSPlayerController thrower && thrower.PlayerPawn != null)
                 {
@@ -344,12 +515,12 @@ namespace WarcraftPlugin.Helpers
             smokeProjectile.SmokeColor.X = color.R;
             smokeProjectile.SmokeColor.Y = color.G;
             smokeProjectile.SmokeColor.Z = color.B;
-            SetSmokeDetonationPosition(smokeProjectile, pos);
+            SetSmokeDetonationPosition(smokeProjectile, spawnPos);
             smokeProjectile.DispatchSpawn();
             smokeProjectile.AcceptInput("InitializeSpawnFromWorld");
-            ForceSmokeDetonation(smokeProjectile, pos);
+            ForceSmokeDetonation(smokeProjectile, spawnPos);
 
-            Server.NextFrame(() => ForceSmokeDetonation(smokeProjectile, pos));
+            Server.NextFrame(() => ForceSmokeDetonation(smokeProjectile, spawnPos));
 
             return smokeProjectile;
         }
@@ -410,7 +581,7 @@ namespace WarcraftPlugin.Helpers
 
             if (delay > 0 && WarcraftPlugin.Instance != null)
             {
-                WarcraftPlugin.Instance.AddTimer(delay, PlaySound);
+                WarcraftPlugin.Instance.AddTimer(delay, PlaySound, TimerFlags.STOP_ON_MAPCHANGE);
                 return;
             }
 
@@ -455,8 +626,9 @@ namespace WarcraftPlugin.Helpers
         /// <param name="health">The health value to set. Defaults to 100.</param>
         public static void SetHp(this CCSPlayerController controller, int health = 100)
         {
-            var pawn = controller.PlayerPawn.Value;
-            if (!controller.PawnIsAlive || pawn == null) return;
+            if (controller == null || !controller.IsValid || !controller.PawnIsAlive) return;
+            var pawn = controller.PlayerPawn?.Value;
+            if (pawn == null || !pawn.IsValid) return;
 
             pawn.Health = health;
 
@@ -470,11 +642,13 @@ namespace WarcraftPlugin.Helpers
         /// <param name="armor">The armor value to set. Defaults to 100.</param>
         public static void SetArmor(this CCSPlayerController controller, int armor = 100)
         {
-            if (armor < 0 || !controller.PawnIsAlive || controller.PlayerPawn.Value == null) return;
+            if (armor < 0 || controller == null || !controller.IsValid || !controller.PawnIsAlive) return;
+            var pawn = controller.PlayerPawn?.Value;
+            if (pawn == null || !pawn.IsValid) return;
 
-            controller.PlayerPawn.Value.ArmorValue = armor;
+            pawn.ArmorValue = armor;
 
-            SafeSetStateChanged(controller.PlayerPawn.Value, "CCSPlayerPawn", "m_ArmorValue");
+            SafeSetStateChanged(pawn, "CCSPlayerPawn", "m_ArmorValue");
         }
 
         /// <summary>
@@ -552,6 +726,104 @@ namespace WarcraftPlugin.Helpers
             SafeSetStateChanged(entity, "CBaseModelEntity", "m_clrRender");
         }
 
+        /// <summary>
+        /// Spawns a newly created model/physics entity using Source 2 CEntityKeyValues("model", modelPath)
+        /// so CPhysicsProp::Spawn receives its collision model upfront without calling SetModel while EF_IN_STAGING_LIST is set
+        /// (which otherwise triggers skeletoninstance.cpp:5405 assertion + 300-400ms Steam minidump frame spikes).
+        /// </summary>
+        public static void DispatchSpawnWithModel(this CBaseModelEntity entity, string modelPath) =>
+            DispatchSpawnWithModel(entity, modelPath, null);
+
+        internal static void DispatchSpawnWithModel(this CBaseModelEntity entity, string modelPath, CCSPlayerController? owner)
+        {
+            using var debug = DebugTrace.Begin(owner);
+            if (entity == null || !entity.IsValid)
+            {
+                debug.Log(DebugCategory.Models, "model.spawn", "rejected", "invalid_entity", new(Asset: ModelAsset(modelPath)));
+                return;
+            }
+
+            var tracked = debug.Includes(DebugCategory.Models);
+            var data = tracked ? ModelDetails(entity, modelPath, inspectModel: false) : default;
+            var started = tracked ? Stopwatch.GetTimestamp() : 0;
+            debug.Log(DebugCategory.Models, "model.spawn", "requested", "dispatch_spawn", data);
+            try
+            {
+                if (string.IsNullOrWhiteSpace(modelPath))
+                    entity.DispatchSpawn();
+                else
+                {
+                    var kv = new CEntityKeyValues();
+                    kv.SetString("model", modelPath);
+                    entity.DispatchSpawn(kv);
+                }
+            }
+            catch
+            {
+                debug.Log(DebugCategory.Models, "model.spawn", "failed", "native_exception", data, started);
+                throw;
+            }
+            if (tracked)
+            {
+                var after = ModelDetails(entity, modelPath, inspectModel: true);
+                debug.Log(DebugCategory.Models, "model.spawn", after.Entity.HasValue ? "returned" : "failed",
+                    after.Entity.HasValue ? "entity_valid" : "entity_invalid_after_spawn", after, started);
+            }
+        }
+
+        internal static void SetModelTracked(this CBaseModelEntity entity, string modelPath, CCSPlayerController? owner)
+        {
+            using var debug = DebugTrace.Begin(owner);
+            if (!debug.Includes(DebugCategory.Models))
+            {
+                entity.SetModel(modelPath);
+                return;
+            }
+            var data = ModelDetails(entity, modelPath, inspectModel: true);
+            data = data with { PreviousModel = data.ObservedModel, ObservedModel = null };
+            var started = Stopwatch.GetTimestamp();
+            debug.Log(DebugCategory.Models, "model.assign", "requested", "set_model", data);
+            try
+            {
+                entity.SetModel(modelPath);
+            }
+            catch
+            {
+                debug.Log(DebugCategory.Models, "model.assign", "failed", "native_exception", data, started);
+                throw;
+            }
+            var after = ModelDetails(entity, modelPath, inspectModel: true);
+            debug.Log(DebugCategory.Models, "model.assign", after.Entity.HasValue ? "returned" : "failed",
+                after.Entity.HasValue ? "entity_valid" : "entity_invalid_after_assignment",
+                after with { PreviousModel = data.PreviousModel }, started);
+        }
+
+        internal static string? ModelAsset(string? path) =>
+            path is { Length: > 0 and <= 256 } && path.StartsWith("models/", StringComparison.OrdinalIgnoreCase) &&
+            !Path.IsPathRooted(path) && !path.Contains("..", StringComparison.Ordinal) ? path : null;
+
+        private static DebugDetails ModelDetails(CBaseModelEntity entity, string? requested, bool inspectModel)
+        {
+            var asset = ModelAsset(requested);
+            if (entity?.IsValid != true)
+                return new(Asset: asset);
+            var index = (int)entity.Index;
+            var type = entity.DesignerName;
+            string? model = null;
+            if (inspectModel)
+            {
+                try
+                {
+                    model = ModelAsset(entity.CBodyComponent?.SceneNode?.GetSkeletonInstance()?.ModelState?.ModelName);
+                }
+                catch (InvalidOperationException)
+                {
+                    // A model may not have a scene node yet.
+                }
+            }
+            return new(Entity: index, EntityType: type, Asset: asset, ObservedModel: model);
+        }
+
         public static bool SafeSetStateChanged(CBaseEntity entity, string className, string fieldName, int extraOffset = 0)
         {
             if (entity == null || !entity.IsValid)
@@ -577,8 +849,13 @@ namespace WarcraftPlugin.Helpers
         /// <returns>True if the player is an ally of the other player, otherwise false.</returns>
         public static bool AllyOf(this CCSPlayerController player, CCSPlayerController otherPlayer)
         {
-            if (player?.PlayerPawn?.Value == null || otherPlayer?.PlayerPawn?.Value == null) return false;
-            return player.PlayerPawn.Value.TeamNum == otherPlayer.PlayerPawn.Value.TeamNum;
+            if (player == null || !player.IsValid || otherPlayer == null || !otherPlayer.IsValid) return false;
+            var pawnA = player.PlayerPawn?.Value;
+            var pawnB = otherPlayer.PlayerPawn?.Value;
+            if (pawnA != null && pawnA.IsValid && pawnB != null && pawnB.IsValid)
+                return pawnA.TeamNum == pawnB.TeamNum;
+
+            return player.Team == otherPlayer.Team && player.Team is CsTeam.Terrorist or CsTeam.CounterTerrorist;
         }
 
         /// <summary>
@@ -590,10 +867,10 @@ namespace WarcraftPlugin.Helpers
         {
             if (entity == null || !entity.IsValid) return;
 
-            var skeletonInstance = entity.CBodyComponent.SceneNode.GetSkeletonInstance();
+            var skeletonInstance = entity.CBodyComponent?.SceneNode?.GetSkeletonInstance();
             if (skeletonInstance != null)
             {
-                entity.AcceptInput("SetScale", null, null, scale.ToString());
+                entity.AcceptInput("SetScale", null, null, scale.ToString(CultureInfo.InvariantCulture));
                 skeletonInstance.Scale = scale;
                 Server.NextFrame(() =>
                 {
@@ -632,10 +909,26 @@ namespace WarcraftPlugin.Helpers
 
         public static void ApplyVelocity(this CCSPlayerPawn pawn, Vector velocity)
         {
+            using var debug = DebugTrace.BeginPawn(pawn);
             if (pawn == null || !pawn.IsValid || velocity == null)
+            {
+                debug.Log(DebugCategory.Functions, "movement.velocity", "rejected", "invalid_pawn_or_velocity");
                 return;
+            }
 
-            pawn.Teleport(null, null, velocity);
+            var started = debug.Includes(DebugCategory.Functions) ? Stopwatch.GetTimestamp() : 0;
+            try
+            {
+                pawn.Teleport(null, null, velocity);
+            }
+            catch
+            {
+                debug.Log(DebugCategory.Functions, "movement.velocity", "failed", "native_exception", started: started);
+                throw;
+            }
+            if (started != 0)
+                debug.Log(DebugCategory.Functions, "movement.velocity", "returned", "teleport_velocity",
+                    new(Entity: (int)pawn.Index, X: velocity.X, Y: velocity.Y, Z: velocity.Z), started);
         }
 
         public static void ApplyVelocity(this CCSPlayerController player, Vector velocity)
@@ -652,7 +945,7 @@ namespace WarcraftPlugin.Helpers
         /// <param name="volume">Optional volume scalar between 0-1. Defaults to 1 (full volume).</param>
         public static void PlayLocalSound(this CCSPlayerController player, string soundPath, float volume = 1f)
         {
-            if (player == null || !player.IsValid) return;
+            if (player == null || !player.IsValid || player.IsBot) return;
 
             var clampedVolume = Math.Clamp(volume, 0f, 1f);
             var command = clampedVolume < 0.999f
@@ -686,14 +979,14 @@ namespace WarcraftPlugin.Helpers
             var pawn = player.PlayerPawn.Value;
             var eyeAngles = pawn.GetEyeAngles();
             float yawAngleRadians = (float)(eyeAngles.Y * Math.PI / 180.0);
-            float yawCos = (float)(Math.Cos(yawAngleRadians) * speed);
-            float yawSin = (float)(Math.Sin(yawAngleRadians) * speed);
-
             float pitchAngleRadians = (float)(eyeAngles.X * Math.PI / 180.0);
+            float horizontalSpeed = (float)(Math.Cos(pitchAngleRadians) * speed);
+
+            float yawCos = (float)(Math.Cos(yawAngleRadians) * horizontalSpeed);
+            float yawSin = (float)(Math.Sin(yawAngleRadians) * horizontalSpeed);
             float pitchSin = (float)(Math.Sin(pitchAngleRadians) * -speed);
 
-            var velocity = new Vector(yawCos, yawSin, pitchSin);
-            return velocity;
+            return new Vector(yawCos, yawSin, pitchSin);
         }
 
         /// <summary>
@@ -796,10 +1089,10 @@ namespace WarcraftPlugin.Helpers
         /// <param name="player">The player controller whose movement is to be disabled.</param>
         public static void DisableMovement(this CCSPlayerController player)
         {
-            if (!player.IsAlive()) return;
-            player.PlayerPawn.Value!.MoveType = MoveType_t.MOVETYPE_NONE;
-            Schema.SetSchemaValue(player.PlayerPawn.Value.Handle, "CBaseEntity", "m_nActualMoveType", 0);
-            Utilities.SetStateChanged(player.PlayerPawn.Value, "CBaseEntity", "m_MoveType");
+            if (!player.TryGetAlivePawn(out var pawn)) return;
+            pawn.MoveType = MoveType_t.MOVETYPE_NONE;
+            Schema.SetSchemaValue(pawn.Handle, "CBaseEntity", "m_nActualMoveType", (byte)MoveType_t.MOVETYPE_NONE);
+            SafeSetStateChanged(pawn, "CBaseEntity", "m_MoveType");
         }
 
         /// <summary>
@@ -808,10 +1101,10 @@ namespace WarcraftPlugin.Helpers
         /// <param name="player">The player controller whose movement is to be enabled.</param>
         public static void EnableMovement(this CCSPlayerController player)
         {
-            if (!player.IsAlive()) return;
-            player.PlayerPawn.Value!.MoveType = MoveType_t.MOVETYPE_WALK;
-            Schema.SetSchemaValue(player.PlayerPawn.Value.Handle, "CBaseEntity", "m_nActualMoveType", 2);
-            Utilities.SetStateChanged(player.PlayerPawn.Value, "CBaseEntity", "m_MoveType");
+            if (!player.TryGetAlivePawn(out var pawn)) return;
+            pawn.MoveType = MoveType_t.MOVETYPE_WALK;
+            Schema.SetSchemaValue(pawn.Handle, "CBaseEntity", "m_nActualMoveType", (byte)MoveType_t.MOVETYPE_WALK);
+            SafeSetStateChanged(pawn, "CBaseEntity", "m_MoveType");
         }
 
         /// <summary>
@@ -822,7 +1115,7 @@ namespace WarcraftPlugin.Helpers
         /// <param name="color">The color of the fade effect.</param>
         public static void Blind(this CCSPlayerController player, float duration, Color color)
         {
-            if (player == null || !player.IsValid) return;
+            if (player == null || !player.IsValid || player.IsBot) return;
 
             var fadeMsg = UserMessage.FromPartialName("Fade");
             fadeMsg.SetInt("duration", Convert.ToInt32(duration * 512));
@@ -840,7 +1133,7 @@ namespace WarcraftPlugin.Helpers
         /// <param name="player">The player controller to unblind.</param>
         public static void Unblind(this CCSPlayerController player)
         {
-            if (player == null || !player.IsValid) return;
+            if (player == null || !player.IsValid || player.IsBot) return;
 
             var fadeMsg = UserMessage.FromPartialName("Fade");
             fadeMsg.SetInt("duration", 0);
@@ -859,24 +1152,45 @@ namespace WarcraftPlugin.Helpers
         /// <param name="killFeedIcon">The icon to display in the kill feed. Attacker must be set</param>
         /// <param name="inflictor">The entity causing the damage, if different from the attacker.</param>
         /// <param name="penetrationKill">Indicates if the damage was caused by a penetration.</param>
-        public static void TakeDamage(this CCSPlayerController victim, float damage, CCSPlayerController attacker,
+        public static unsafe void TakeDamage(this CCSPlayerController victim, float damage, CCSPlayerController attacker,
             KillFeedIcon? killFeedIcon = null, CCSPlayerController inflictor = null, bool penetrationKill = false,
-            string abilityName = null, DamageTypes damageType = DamageTypes.Generic)
+            string abilityName = null, DamageTypes damageType = DamageTypes.Generic,
+            DamageKind damageKind = DamageKind.AbilityDirect)
         {
-            PersistentLogger.Breadcrumb(nameof(TakeDamage), $"Entering scripted damage path for victim='{victim?.PlayerName}' attacker='{attacker?.PlayerName}' damage={damage}.", throttleMs: 250);
-
+            using var debug = DebugTrace.Begin(attacker ?? victim);
+            var started = debug.Includes(DebugCategory.Functions) ? Stopwatch.GetTimestamp() : 0;
             if (victim == null || !victim.IsValid)
+            {
+                debug.Log(DebugCategory.Functions, "damage.scripted", "rejected", "invalid_victim");
                 return;
+            }
 
             var victimPawn = victim.Pawn?.Value;
             if (victimPawn == null || !victimPawn.IsValid)
+            {
+                debug.Log(DebugCategory.Functions, "damage.scripted", "rejected", "invalid_pawn");
                 return;
+            }
+
+            if (PersistentLogger.TryClaimBreadcrumbSlot(nameof(TakeDamage), "enter", throttleMs: 250, out var enterTs))
+            {
+                var attackerLabel = attacker?.IsValid == true ? attacker.PlayerName : "world";
+                PersistentLogger.WriteClaimedBreadcrumb(
+                    nameof(TakeDamage),
+                    $"Entering scripted damage path ({damageKind}) for victim='{victim.PlayerName}' attacker='{attackerLabel}' damage={damage}.",
+                    enterTs);
+            }
 
             var healthBefore = victimPawn.Health;
-            var size = Schema.GetClassSize("CTakeDamageInfo");
+            var armorBefore = (victimPawn as CCSPlayerPawn)?.ArmorValue ?? 0;
+            var size = _cachedTakeDamageInfoSize > 0
+                ? _cachedTakeDamageInfoSize
+                : (_cachedTakeDamageInfoSize = Schema.GetClassSize("CTakeDamageInfo"));
             const int attackerInfoOffset = 0x98;
             if (size < attackerInfoOffset + Marshal.SizeOf<Struct.CAttackerInfo>())
             {
+                debug.Log(DebugCategory.Functions, "damage.scripted", "failed", "native_layout_invalid",
+                    new(Amount: damage), started);
                 PersistentLogger.Error(nameof(TakeDamage), $"CTakeDamageInfo size {size} cannot contain the attacker metadata.");
                 if (damage > 0)
                     ApplyDirectDamageFallback(victim, victimPawn, damage);
@@ -884,11 +1198,13 @@ namespace WarcraftPlugin.Helpers
             }
 
             var ptr = Marshal.AllocHGlobal(size);
+            var previousDamageKind = _activeScriptedDamageKind;
+            var previousBlockedByPreHook = _scriptedDamageBlockedByPreHook;
+            bool blockedByPreHook = false;
 
             try
             {
-                for (var i = 0; i < size; i++)
-                    Marshal.WriteByte(ptr, i, 0);
+                NativeMemory.Clear((void*)ptr, (nuint)size);
 
                 var damageInfo = new CTakeDamageInfo(ptr);
                 var effectiveAttacker = attacker != null && attacker.IsValid ? attacker : null;
@@ -898,7 +1214,7 @@ namespace WarcraftPlugin.Helpers
                 Marshal.StructureToPtr(attackerInfo, ptr + attackerInfoOffset, false);
 
                 var attackerPawnRaw = effectiveAttacker?.Pawn?.Raw ?? victim.Pawn.Raw;
-                var inflictorRaw = inflictor?.Pawn?.Raw ?? attackerPawnRaw;
+                var inflictorRaw = inflictor?.IsValid == true ? (inflictor.Pawn?.Raw ?? attackerPawnRaw) : attackerPawnRaw;
 
                 damageInfo.Inflictor.Raw = inflictorRaw;
                 damageInfo.Attacker.Raw = attackerPawnRaw;
@@ -913,7 +1229,7 @@ namespace WarcraftPlugin.Helpers
 
                 var attackerClass = effectiveAttacker?.GetWarcraftPlayer()?.GetClass();
 
-                if (killFeedIcon != null)
+                if (killFeedIcon != null && victim.PlayerPawn?.Value != null)
                 {
                     var isLethalDamage = (victim.PlayerPawn.Value.Health - damage) <= 0;
                     attackerClass?.SetKillFeedIcon(isLethalDamage ? killFeedIcon : null);
@@ -927,18 +1243,59 @@ namespace WarcraftPlugin.Helpers
                         victim.PrintToChat($" {WarcraftPlugin.Instance.Localizer["bonus.damage.health.victim", damage, abilityName]}");
                 }
 
-                PersistentLogger.Breadcrumb(nameof(TakeDamage), "Invoking native TakeDamage function.", throttleMs: 250);
-                TakeDamageInvoker?.Invoke(victimPawn, damageInfo);
+                PersistentLogger.Breadcrumb(nameof(TakeDamage), "invoke", "Invoking native TakeDamage function.", throttleMs: 250);
+                var pendingAttackerHandle = (effectiveAttacker ?? victim).Handle;
+                var pendingToken = EnqueuePendingScriptedHurt(pendingAttackerHandle, victim.Handle, Server.CurrentTime, damageKind);
+                bool nativeDealtDamage = false;
+                _activeScriptedDamageKind = damageKind;
+                _scriptedDamageBlockedByPreHook = false;
+                try
+                {
+                    TakeDamageInvoker.Value?.Invoke(victimPawn, damageInfo);
+                    blockedByPreHook = _scriptedDamageBlockedByPreHook;
+                    nativeDealtDamage = !blockedByPreHook &&
+                        victimPawn.IsValid &&
+                        (victimPawn.Health < healthBefore || ((victimPawn as CCSPlayerPawn)?.ArmorValue ?? 0) < armorBefore);
+                }
+                catch
+                {
+                    debug.Log(DebugCategory.Functions, "damage.scripted", "failed", "native_exception",
+                        new(Amount: damage), started);
+                    throw;
+                }
+                finally
+                {
+                    if (!nativeDealtDamage)
+                    {
+                        CancelPendingScriptedHurt(pendingToken);
+                    }
+                }
             }
             finally
             {
+                _activeScriptedDamageKind = previousDamageKind;
+                _scriptedDamageBlockedByPreHook = previousBlockedByPreHook;
                 Marshal.FreeHGlobal(ptr);
             }
 
-            if (damage > 0 && victimPawn.IsValid && victim.PawnIsAlive && victimPawn.Health >= healthBefore)
+            var armorAfter = (victimPawn as CCSPlayerPawn)?.ArmorValue ?? 0;
+            var fallback = damage > 0 && !blockedByPreHook && victimPawn.IsValid && victim.IsValid && victim.PawnIsAlive &&
+                victimPawn.Health >= healthBefore && armorAfter >= armorBefore;
+            if (fallback)
             {
                 PersistentLogger.Warn(nameof(TakeDamage), $"Native scripted damage did not reduce health for '{victim.PlayerName}'. Applying direct fallback.", mirrorConsole: false);
                 ApplyDirectDamageFallback(victim, victimPawn, damage);
+            }
+            if (started != 0)
+            {
+                int? healthAfter = victimPawn.IsValid ? victimPawn.Health : null;
+                int? currentArmor = victimPawn is CCSPlayerPawn playerPawn && playerPawn.IsValid ? playerPawn.ArmorValue : null;
+                var changed = healthAfter < healthBefore || currentArmor < armorBefore;
+                debug.Log(DebugCategory.Functions, "damage.scripted",
+                    blockedByPreHook ? "rejected" : changed ? "applied" : "returned",
+                    blockedByPreHook ? "damage_prevented" : fallback ? "direct_fallback" : changed ? "native_damage" : "no_observed_damage",
+                    new(Target: victim.IsValid ? (int)victim.Index : null, Before: healthBefore, After: healthAfter,
+                        ArmorBefore: armorBefore, ArmorAfter: currentArmor, Amount: damage), started);
             }
         }
 
@@ -972,13 +1329,24 @@ namespace WarcraftPlugin.Helpers
         /// <param name="abilityName">The name of the ability used to heal (optional).</param>
         /// <param name="healer">The player who performed the healing (optional).</param>
         /// <returns>The actual amount of health restored, capped by MaxHealth.</returns>
+        internal static int ComputeClampedHealTarget(int currentHealth, int maxHealth, int amount)
+        {
+            if (amount <= 0 || currentHealth >= maxHealth)
+                return currentHealth;
+
+            return Math.Min(currentHealth + amount, maxHealth);
+        }
+
         public static int Heal(this CCSPlayerController player, int amount, string abilityName = null, CCSPlayerController healer = null)
         {
-            if (amount <= 0 || !player.IsAlive()) return 0;
+            if (amount <= 0 || !player.TryGetAlivePawn(out var pawn)) return 0;
 
-            var healAmount = Math.Min(amount, player.PlayerPawn.Value.MaxHealth - player.PlayerPawn.Value.Health);
-            var playerCalculatedHealth = player.PlayerPawn.Value.Health + healAmount;
-            player.SetHp(Math.Min(playerCalculatedHealth, player.PlayerPawn.Value.MaxHealth));
+            var targetHealth = ComputeClampedHealTarget(pawn.Health, pawn.MaxHealth, amount);
+            var healAmount = Math.Max(0, targetHealth - pawn.Health);
+            if (healAmount <= 0)
+                return 0;
+
+            player.SetHp(targetHealth);
 
             var abilitySuffix = string.IsNullOrEmpty(abilityName) ? "" : $"{ChatColors.Gold} [{abilityName}]";
 
@@ -1003,12 +1371,16 @@ namespace WarcraftPlugin.Helpers
         /// <param name="weaponName">The designer name of the weapon to drop.</param>
         public static void DropWeaponByDesignerName(this CCSPlayerController player, string weaponName)
         {
-            var matchedWeapon = player.PlayerPawn.Value.WeaponServices.MyWeapons.ToList()
-                .Where(x => x.Value.DesignerName == weaponName).FirstOrDefault();
+            var weaponServices = player?.PlayerPawn?.Value?.WeaponServices;
+            if (weaponServices?.MyWeapons == null)
+                return;
+
+            var matchedWeapon = weaponServices.MyWeapons
+                .FirstOrDefault(x => x != null && x.IsValid && x.Value?.DesignerName == weaponName);
 
             if (matchedWeapon != null && matchedWeapon.IsValid)
             {
-                player.PlayerPawn.Value.WeaponServices.ActiveWeapon.Raw = matchedWeapon.Raw;
+                weaponServices.ActiveWeapon.Raw = matchedWeapon.Raw;
                 player.DropActiveWeapon();
             }
         }
@@ -1030,7 +1402,7 @@ namespace WarcraftPlugin.Helpers
                 if (weapon.IsValid && weapon.Value is { } w)
                 {
                     var ccsWeapon = w.As<CCSWeaponBase>();
-                    if (ccsWeapon?.IsValid == true && ccsWeapon.VData?.GearSlot == slot)
+                    if (ccsWeapon?.IsValid == true && (!slot.HasValue || ccsWeapon.VData?.GearSlot == slot.Value))
                     {
                         switch (action)
                         {
@@ -1088,17 +1460,30 @@ namespace WarcraftPlugin.Helpers
         /// </summary>
         /// <param name="obj">The entity to remove.</param>
         public static void RemoveIfValid(this CBaseEntity obj)
+            => RemoveIfValid(obj, null);
+
+        internal static void RemoveIfValid(this CBaseEntity obj, CCSPlayerController? owner)
         {
             if (obj != null && obj.IsValid)
             {
+                using var debug = DebugTrace.Begin(owner);
+                if (obj is CBaseModelEntity model && debug.Includes(DebugCategory.Models))
+                    debug.Log(DebugCategory.Models, "model.cleanup", "requested", "remove_entity",
+                        ModelDetails(model, null, inspectModel: true));
                 obj?.Remove();
             }
         }
 
         public static T CreateEntityByNameSafe<T>(string name) where T : CBaseEntity
         {
+            using var debug = DebugTrace.Begin();
+            var started = debug.Includes(DebugCategory.Functions) ? Stopwatch.GetTimestamp() : 0;
             var entity = Utilities.CreateEntityByName<T>(name);
-            return entity != null && entity.IsValid ? entity : null;
+            var valid = entity != null && entity.IsValid;
+            if (started != 0)
+                debug.Log(DebugCategory.Functions, "entity.create", valid ? "returned" : "failed",
+                    valid ? "entity_valid" : "entity_invalid", new(Entity: valid ? (int)entity.Index : null, EntityType: name), started);
+            return valid ? entity : null;
         }
 
         public static void NextFrameIfAlive(CCSPlayerController player, Action<CCSPlayerController, CCSPlayerPawn> action)
@@ -1132,14 +1517,30 @@ namespace WarcraftPlugin.Helpers
         /// <returns>True if the player controller and pawn is valid</returns>
         public static bool IsValid(this CCSPlayerController player)
         {
-            return player != null && player.IsValid && player.PlayerPawn.IsValid;
+            return player != null && player.IsValid && player.PlayerPawn != null && player.PlayerPawn.IsValid;
+        }
+
+        [GeneratedRegex(@"^\d+\s\[[^\]]+\]\s*")]
+        private static partial Regex NamePrefixRegex();
+
+        internal static string StripNamePrefix(string rawName)
+        {
+            if (string.IsNullOrWhiteSpace(rawName))
+                return string.Empty;
+
+            var clean = rawName;
+            while (NamePrefixRegex().IsMatch(clean))
+            {
+                clean = NamePrefixRegex().Replace(clean, string.Empty, 1);
+            }
+
+            return clean.Trim();
         }
 
         public static string GetRealPlayerName(this CCSPlayerController player)
         {
             if (player == null || !player.IsValid) return string.Empty;
-            var playerNameClean = Regex.Replace(player.PlayerName, @"\d+\s\[.*\]\s", "");
-            return playerNameClean.Trim();
+            return StripNamePrefix(player.PlayerName);
         }
 
         /// <summary>
@@ -1153,10 +1554,22 @@ namespace WarcraftPlugin.Helpers
             // Ensure the factor is between 0 (black) and 1 (original color) or higher
             factor = Math.Clamp(factor, 0f, 2f); // Clamping to a sensible range for brightness adjustment
 
-            // Calculate the new RGB values
-            int r = (int)(color.R + (255 - color.R) * (factor - 1));
-            int g = (int)(color.G + (255 - color.G) * (factor - 1));
-            int b = (int)(color.B + (255 - color.B) * (factor - 1));
+            int r;
+            int g;
+            int b;
+            if (factor <= 1f)
+            {
+                r = (int)MathF.Round(color.R * factor);
+                g = (int)MathF.Round(color.G * factor);
+                b = (int)MathF.Round(color.B * factor);
+            }
+            else
+            {
+                var brighten = factor - 1f;
+                r = (int)MathF.Round(color.R + (255 - color.R) * brighten);
+                g = (int)MathF.Round(color.G + (255 - color.G) * brighten);
+                b = (int)MathF.Round(color.B + (255 - color.B) * brighten);
+            }
 
             // Ensure the values are within the 0-255 range
             r = Math.Clamp(r, 0, 255);
@@ -1190,10 +1603,15 @@ namespace WarcraftPlugin.Helpers
         /// <param name="abilityLevel">The level of the ability.</param>
         /// <param name="successChanceAtMaxLevel">Chance of success at maximum level (default is 100).</param>
         /// <returns>True if the roll is successful, otherwise false.</returns>
+        internal static float ComputeAbilityCheckChance(int abilityLevel, int successChanceAtMaxLevel = 100)
+        {
+            var clampedLevel = Math.Clamp(abilityLevel, 0, WarcraftPlugin.MaxSkillLevel);
+            return clampedLevel * (successChanceAtMaxLevel / (float)WarcraftPlugin.MaxSkillLevel);
+        }
+
         public static bool RollAbilityCheck(int abilityLevel, int successChanceAtMaxLevel = 100)
         {
-            var chanceInterval = successChanceAtMaxLevel / WarcraftPlugin.MaxSkillLevel;
-            return RollDice(chanceInterval * abilityLevel);
+            return RollChance(ComputeAbilityCheckChance(abilityLevel, successChanceAtMaxLevel));
         }
 
         /// <summary>
@@ -1309,10 +1727,15 @@ namespace WarcraftPlugin.Helpers
     internal static class RandomProvider
     {
         private static readonly Random _random = Random.Shared;
-
+#if WC_SMOKETEST
+        [ThreadStatic]
+        internal static double? ForcedNextDouble;
+        internal static double NextDouble() => ForcedNextDouble ?? _random.NextDouble();
+#else
         internal static double NextDouble() => _random.NextDouble();
+#endif
         internal static int Next(int maxValue) => _random.Next(maxValue);
         internal static int Next(int minValue, int maxValue) => _random.Next(minValue, maxValue);
-        internal static float NextFloat() => (float)_random.NextDouble();
+        internal static float NextFloat() => (float)NextDouble();
     }
 }

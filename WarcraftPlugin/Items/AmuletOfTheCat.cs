@@ -2,11 +2,10 @@ using CounterStrikeSharp.API.Core;
 using WarcraftPlugin.Core.Effects;
 using CounterStrikeSharp.API.Modules.UserMessages;
 using CounterStrikeSharp.API;
-using System.Linq;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using WarcraftPlugin.Core;
+using WarcraftPlugin.Helpers;
 
 namespace WarcraftPlugin.Items;
 
@@ -52,15 +51,14 @@ internal class AmuletOfTheCat : ShopItem
             3257325156
         ];
 
-        // Tracks controllers, not pawn handles, so the item survives death/respawn.
-        private static readonly HashSet<ulong> _silentPlayers = [];
+        // Reference-counted by controller handle so overlapping spawn callbacks never prematurely unhook.
+        private static readonly Dictionary<IntPtr, int> SilentControllerCounts = [];
         private static bool _hooked;
-        private ulong _ownerKey;
+        private IntPtr _registeredHandle;
 
         public override void OnStart()
         {
-            var pawn = Owner?.PlayerPawn?.Value;
-            if (pawn == null) { Destroy(); return; }
+            if (!Owner.TryGetAlivePawn(out _)) { Destroy(); return; }
 
             if (!_hooked)
             {
@@ -68,25 +66,42 @@ internal class AmuletOfTheCat : ShopItem
                 _hooked = true;
             }
 
-            _ownerKey = GetPlayerKey(Owner);
-            _silentPlayers.Add(_ownerKey);
-            Owner.PrintToChat($" {Localizer["item.amulet_of_the_cat.activated"]}");
+            _registeredHandle = Owner.Handle;
+            SilentControllerCounts.TryGetValue(_registeredHandle, out var currentCount);
+            SilentControllerCounts[_registeredHandle] = currentCount + 1;
+            if (currentCount == 0)
+            {
+                Owner.PrintToChat($" {Localizer["item.amulet_of_the_cat.activated"]}");
+            }
         }
 
         private static HookResult PreFootstepMessage(UserMessage um)
         {
+            if (SilentControllerCounts.Count == 0)
+                return HookResult.Continue;
+
             var soundEvent = um.ReadUInt("soundevent_hash");
             if (!FootstepSoundEvents.Contains(soundEvent) && !SilentSoundEvents.Contains(soundEvent))
                 return HookResult.Continue;
 
             var entityIndex = um.ReadInt("source_entity_index");
-            var player = PlayerCache.GetPlayers().FirstOrDefault(p =>
-                p.PlayerPawn?.Value?.Index == entityIndex);
-
-            if (player == null)
+            if (entityIndex <= 0)
                 return HookResult.Continue;
 
-            if (!_silentPlayers.Contains(GetPlayerKey(player)))
+            var entity = Utilities.GetEntityFromIndex<CBaseEntity>(entityIndex);
+            if (entity == null || !entity.IsValid)
+                return HookResult.Continue;
+
+            var designerName = entity.DesignerName ?? string.Empty;
+            if (designerName != "player" && !designerName.Contains("player_pawn", StringComparison.Ordinal))
+                return HookResult.Continue;
+
+            var pawn = entity.As<CCSPlayerPawn>();
+            if (pawn == null || !pawn.IsValid)
+                return HookResult.Continue;
+
+            var controller = pawn.Controller?.Value?.As<CCSPlayerController>();
+            if (controller == null || !controller.IsValid || !SilentControllerCounts.ContainsKey(controller.Handle))
                 return HookResult.Continue;
 
             um.Recipients.Clear();
@@ -97,13 +112,19 @@ internal class AmuletOfTheCat : ShopItem
 
         public override void OnFinish()
         {
-            if (_ownerKey != 0)
+            if (_registeredHandle != IntPtr.Zero)
             {
-                _silentPlayers.Remove(_ownerKey);
-                _ownerKey = 0;
+                if (SilentControllerCounts.TryGetValue(_registeredHandle, out var count))
+                {
+                    if (count <= 1)
+                        SilentControllerCounts.Remove(_registeredHandle);
+                    else
+                        SilentControllerCounts[_registeredHandle] = count - 1;
+                }
+                _registeredHandle = IntPtr.Zero;
             }
 
-            if (_silentPlayers.Count == 0 && _hooked)
+            if (SilentControllerCounts.Count == 0 && _hooked)
             {
                 WarcraftPlugin.Instance?.UnhookUserMessage(208, PreFootstepMessage, HookMode.Pre);
                 _hooked = false;
@@ -112,23 +133,12 @@ internal class AmuletOfTheCat : ShopItem
 
         internal static void Reset()
         {
-            _silentPlayers.Clear();
+            SilentControllerCounts.Clear();
             if (!_hooked)
                 return;
 
             WarcraftPlugin.Instance?.UnhookUserMessage(208, PreFootstepMessage, HookMode.Pre);
             _hooked = false;
-        }
-
-        private static ulong GetPlayerKey(CCSPlayerController player)
-        {
-            if (player?.UserId is int userId && userId > 0)
-                return (uint)userId;
-
-            if (player?.SteamID > 0)
-                return player.SteamID;
-
-            return unchecked((ulong)(player?.Handle.ToInt64() ?? 0));
         }
     }
 }
